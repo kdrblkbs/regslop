@@ -183,6 +183,12 @@ mod tests {
 
     const REPO_URL: &str = "https://gitlab.example.com/group/repo.git";
 
+    /// parses like `load_config` does, so the tests use the same toml parser as the binary
+    fn from_toml<T: serde::de::DeserializeOwned>(toml: &str) -> anyhow::Result<T> {
+        use figment::providers::Format;
+        Ok(figment::Figment::from(figment::providers::Toml::string(toml)).extract()?)
+    }
+
     /// keeps the developer's global and system git config (commit.gpgsign, http.extraHeader,
     /// url.*.insteadOf, http.proxy, ...) and proxy env vars for the local test servers out of the tests
     fn isolated_envs() -> Vec<(&'static str, String)> {
@@ -256,7 +262,7 @@ mod tests {
         struct Wrapper {
             provider: Provider,
         }
-        let parse = |value: &str| toml::from_str::<Wrapper>(&format!("provider = {value:?}"));
+        let parse = |value: &str| from_toml::<Wrapper>(&format!("provider = {value:?}"));
 
         assert_eq!(parse("github").expect("github").provider, Provider::Github);
         assert_eq!(parse("gitlab").expect("gitlab").provider, Provider::Gitlab);
@@ -267,7 +273,7 @@ mod tests {
 
     #[test]
     fn git_config_deserialize_ok() {
-        let config: GitConfig = toml::from_str(
+        let config: GitConfig = from_toml(
             r#"
             provider = "gitlab"
             base_url = "https://gitlab.example.com"
@@ -330,7 +336,7 @@ mod tests {
             ),
         ] {
             assert!(
-                toml::from_str::<GitConfig>(&config).is_err(),
+                from_toml::<GitConfig>(&config).is_err(),
                 "{case} must be rejected"
             );
         }

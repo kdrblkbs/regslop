@@ -28,18 +28,28 @@ docker build -t regslop:dev .
 
 regslop reads its config from `./regslop_config.toml` in its working directory and writes everything it produces into `./regslop_sandbox`. Inside the container, the working directory is `/work`. To use a different config file, pass its path with `-c`/`--config`.
 
-Start with the example config:
+Adjust `regslop_config.toml` to your repositories and prompts. The two required tokens can be set either in the file (`token` in `[git]` and in `[bedrock]`) or as environment variables, see below.
+
+**Environment variables.** Every config value can also be set via an environment variable, which overrides the config file. The name is `REGSLOP_` followed by the TOML path in upper case, with `__` (two underscores) between table and key:
 
 ```sh
-cp regslop_config.example.toml regslop_config.toml
-# then fill in tokens, repositories and prompts
+REGSLOP_GIT__TOKEN="..."           # [git] token, required
+REGSLOP_BEDROCK__TOKEN="..."       # [bedrock] token, required
+REGSLOP_BEDROCK__MAX_ITERATIONS=64 # [bedrock] max_iterations
 ```
+
+Every environment variable starting with `REGSLOP_` is read as config, so one that matches no config key (e.g. a typo like `REGSLOP_GIT_TOKEN` with a single underscore) stops regslop with an error. Don't use the `REGSLOP_` prefix for anything else.
+
+Lists such as `in_repos` can only be replaced as a whole, using TOML inline syntax, e.g. `REGSLOP_GIT__IN_REPOS='[{ repository_path = "org/repo", source_branch = "main" }]'`. An env var can override a value but not remove it; to drop an optional value such as `temperature`, edit the file.
+
+With Docker, pass them with `-e`, e.g. `-e REGSLOP_GIT__TOKEN`. Without a value, Docker takes the value from your shell.
 
 **Recommended: mount a working directory.** Put `regslop_config.toml` into a directory and mount that directory as `/work`. The sandbox with the results then ends up next to the config on your machine:
 
 ```sh
 docker run --rm \
   --user "$(id -u):$(id -g)" \
+  -e REGSLOP_GIT__TOKEN -e REGSLOP_BEDROCK__TOKEN \
   -v "$PWD:/work" \
   regslop:dev
 # results: ./regslop_sandbox/out/
@@ -53,6 +63,7 @@ docker run --rm \
 
 ```sh
 docker run --rm \
+  -e REGSLOP_GIT__TOKEN -e REGSLOP_BEDROCK__TOKEN \
   -v "$PWD/regslop_config.toml:/work/regslop_config.toml:ro" \
   regslop:dev
 ```

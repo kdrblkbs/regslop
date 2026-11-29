@@ -2,7 +2,8 @@
 # github or gitlab
 provider = "github"
 base_url = "https://github.com"
-token = "<todo insert token>"
+# required: set the token here or via the env var REGSLOP_GIT__TOKEN
+# token = "..."
 in_repos = [
     { repository_path = "example-org/inventory-service", source_branch = "main" },
     { repository_path = "example-org/inventory-web", source_branch = "main" },
@@ -10,7 +11,8 @@ in_repos = [
 out_repo = { repository_path = "example-org/inventory-regulatory", source_branch = "main" }
 
 [bedrock]
-token = "<todo insert token>"
+# required: set the token here or via the env var REGSLOP_BEDROCK__TOKEN
+# token = "..."
 max_iterations = 128
 client_timeout_mins = 10
 max_tokens = 8192
