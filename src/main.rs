@@ -2,7 +2,12 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use anyhow::ensure;
 use clap::Parser;
+use figment::Figment;
+use figment::providers::Env;
+use figment::providers::Format;
+use figment::providers::Toml;
 use serde::Deserialize;
 
 mod converse;
@@ -45,14 +50,6 @@ struct Config {
     bedrock: BedrockConfig,
 }
 
-fn load_config(config_path: &Path) -> anyhow::Result<Config> {
-    let config_content = std::fs::read_to_string(config_path)
-        .with_context(|| format!("failed to read config file at {}", config_path.display()))?;
-    let config: Config = toml::from_str(&config_content)
-        .with_context(|| format!("failed to deserialize config at {}", config_path.display()))?;
-    Ok(config)
-}
-
 fn clone_repos(git_config: &git::GitConfig, sandbox: &util::Sandbox) -> anyhow::Result<()> {
     for repo in &git_config.in_repos {
         git::clone(
@@ -71,13 +68,31 @@ fn clone_repos(git_config: &git::GitConfig, sandbox: &util::Sandbox) -> anyhow::
     )
 }
 
+fn load_config(config_path: &Path) -> anyhow::Result<Config> {
+    let config: Config = Figment::new()
+        .merge(Toml::file_exact(config_path))
+        .merge(Env::prefixed("REGSLOP_").split("__"))
+        .extract()
+        .context("failed to load config")?;
+
+    ensure!(
+        !config.git.token.trim().is_empty(),
+        "git token is empty, set `token` in [git] of the config file or the env var \
+         REGSLOP_GIT__TOKEN"
+    );
+    ensure!(
+        !config.bedrock.token.trim().is_empty(),
+        "bedrock token is empty, set `token` in [bedrock] of the config file or the env var \
+         REGSLOP_BEDROCK__TOKEN"
+    );
+
+    Ok(config)
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = load_config(&args.config)?;
-    // TODO: check if env contains git/bedrock token
-    // TODO: token from env -> token from file
-    // TODO: error if any token == ""
-    // there is probably a crate that does all of this
+
     let sandbox = util::prepare_sandbox(SANDBOX_ROOT, SANDBOX_IN, SANDBOX_OUT)?;
     clone_repos(&config.git, &sandbox)?;
 
@@ -88,9 +103,12 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    const CONFIG: &str = include_str!("../regslop_config.toml");
+
     #[test]
-    fn example_config_deserializes() {
-        toml::from_str::<Config>(include_str!("../regslop_config.example.toml"))
-            .expect("example config to match the config structs");
+    fn committed_config_deserializes() {
+        Figment::from(Toml::string(CONFIG))
+            .extract::<Config>()
+            .expect("committed config to match the config structs");
     }
 }
