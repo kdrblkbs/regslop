@@ -28,6 +28,17 @@ impl Provider {
 pub(crate) struct InRepository {
     pub(crate) repository_path: String,
     pub(crate) source_branch: Option<String>,
+    /// directory name below in/, defaults to the last segment of repository_path. needed when two
+    /// in_repos would otherwise end up in the same directory, e.g. team-a/backend and team-b/backend
+    pub(crate) local_name: Option<String>,
+}
+
+impl InRepository {
+    pub(crate) fn local_name(&self) -> &str {
+        self.local_name
+            .as_deref()
+            .unwrap_or_else(|| default_local_name(&self.repository_path))
+    }
 }
 
 #[derive(Deserialize)]
@@ -47,6 +58,44 @@ pub(crate) struct GitConfig {
     pub(crate) token: String,
     pub(crate) in_repos: Vec<InRepository>,
     pub(crate) out_repo: OutRepository,
+}
+
+impl GitConfig {
+    /// checks what can be checked without the network, so a bad config fails before the sandbox
+    /// is wiped and before anything is cloned
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        validate_repository_path(&self.out_repo.repository_path)?;
+        // lowercase, so names that only differ in case also clash on case-insensitive filesystems
+        let mut seen: Vec<(String, &str)> = Vec::new();
+        for repo in &self.in_repos {
+            validate_repository_path(&repo.repository_path)?;
+            let local_name = repo.local_name();
+            anyhow::ensure!(
+                is_valid_path_segment(local_name) && !local_name.eq_ignore_ascii_case(".git"),
+                "invalid local_name {local_name:?} of {:?}: expected a single directory name \
+                 consisting of ascii letters, digits, '-', '_' and '.'",
+                repo.repository_path
+            );
+            let key = local_name.to_ascii_lowercase();
+            if let Some((_, other)) = seen.iter().find(|(seen_key, _)| *seen_key == key) {
+                anyhow::bail!(
+                    "in_repos {other:?} and {:?} would both be cloned into in/{local_name}, \
+                     set a distinct local_name on one of them",
+                    repo.repository_path
+                );
+            }
+            seen.push((key, &repo.repository_path));
+        }
+        Ok(())
+    }
+}
+
+/// the directory name git itself would pick for the clone url
+fn default_local_name(repository_path: &str) -> &str {
+    repository_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(repository_path)
 }
 
 fn basic_auth_header(user: &str, git_token: &str) -> String {
@@ -97,12 +146,17 @@ fn is_valid_path_segment(segment: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn build_repo_url(base_url: &str, repository_path: &str) -> anyhow::Result<String> {
+fn validate_repository_path(repository_path: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         repository_path.split('/').all(is_valid_path_segment),
         "invalid repository_path {repository_path:?}: expected a path like group/sub/repo \
          consisting of ascii letters, digits, '-', '_' and '.'"
     );
+    Ok(())
+}
+
+fn build_repo_url(base_url: &str, repository_path: &str) -> anyhow::Result<String> {
+    validate_repository_path(repository_path)?;
     let base = parse_base_url(base_url)?;
     let repo_url = base.join(&format!("{repository_path}.git"))?;
     anyhow::ensure!(
@@ -112,13 +166,20 @@ fn build_repo_url(base_url: &str, repository_path: &str) -> anyhow::Result<Strin
     Ok(repo_url.into())
 }
 
-fn build_clone_args(repo_url: String, source_branch: Option<&str>) -> Vec<String> {
+fn build_clone_args(
+    repo_url: String,
+    source_branch: Option<&str>,
+    local_name: Option<&str>,
+) -> Vec<String> {
     let mut args = vec!["clone".to_string()];
     if let Some(branch) = source_branch {
         args.push(format!("--branch={branch}"));
     }
     args.push("--".to_string());
     args.push(repo_url);
+    if let Some(local_name) = local_name {
+        args.push(local_name.to_string());
+    }
     args
 }
 
@@ -170,10 +231,11 @@ pub(crate) fn clone(
     working_dir: impl AsRef<Path>,
     repository_path: &str,
     source_branch: Option<&str>,
+    local_name: Option<&str>,
 ) -> anyhow::Result<()> {
     let repo_url = build_repo_url(&config.base_url, repository_path)?;
     let auth_env = auth_envs(config.provider, &config.base_url, &config.token)?;
-    let clone_args = build_clone_args(repo_url, source_branch);
+    let clone_args = build_clone_args(repo_url, source_branch, local_name);
     run_git(working_dir.as_ref(), &clone_args, auth_env)
 }
 
@@ -334,6 +396,12 @@ mod tests {
                      in_repos = [\"https://x/g/r.git\"]\n{valid_out_repo}"
                 ),
             ),
+            (
+                "local_name in out_repo",
+                "provider = \"gitlab\"\nbase_url = \"https://x\"\nin_repos = []\n\
+                 out_repo = { repository_path = \"g/d\", local_name = \"docs\" }"
+                    .to_string(),
+            ),
         ] {
             assert!(
                 from_toml::<GitConfig>(&config).is_err(),
@@ -481,7 +549,7 @@ mod tests {
         });
         let target = tempfile::tempdir().expect("to create a temp dir for the clone");
         let envs = isolated_auth_envs(Provider::Gitlab, "https://gitlab.example.com");
-        let args = build_clone_args(format!("http://{redirector}/repo.git"), None);
+        let args = build_clone_args(format!("http://{redirector}/repo.git"), None, None);
 
         let err = run_git(target.path(), &args, envs).expect_err("redirect to be refused");
 
@@ -600,7 +668,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                build_clone_args(REPO_URL.to_string(), branch),
+                build_clone_args(REPO_URL.to_string(), branch, None),
                 expected,
                 "{branch:?}"
             );
@@ -615,7 +683,7 @@ mod tests {
 
         for (branch, expected_branch) in [(None, "main"), (Some("develop"), "develop")] {
             let target = tempfile::tempdir().expect("to create a temp dir for the clone");
-            let args = build_clone_args(source.to_string(), branch);
+            let args = build_clone_args(source.to_string(), branch, None);
 
             run_git(target.path(), &args, isolated_envs()).expect("clone to succeed");
 
@@ -635,11 +703,11 @@ mod tests {
 
         for (args, expected_in_err) in [
             (
-                build_clone_args(format!("{source}-missing"), None),
+                build_clone_args(format!("{source}-missing"), None, None),
                 "does not exist",
             ),
             (
-                build_clone_args(source.to_string(), Some("no-such-branch")),
+                build_clone_args(source.to_string(), Some("no-such-branch"), None),
                 "Remote branch no-such-branch not found",
             ),
         ] {
@@ -669,7 +737,7 @@ mod tests {
                     source_branch: None,
                 },
             };
-            let result = clone(&config, target.path(), path, None);
+            let result = clone(&config, target.path(), path, None, None);
             assert!(result.is_err(), "{base_url} + {path} must be rejected");
         }
         assert_eq!(
@@ -679,5 +747,136 @@ mod tests {
             0,
             "nothing must be cloned"
         );
+    }
+
+    fn config_with_in_repos(in_repos: &str) -> anyhow::Result<GitConfig> {
+        from_toml(&format!(
+            "provider = \"gitlab\"\nbase_url = \"https://gitlab.example.com\"\n\
+             in_repos = {in_repos}\nout_repo = {{ repository_path = \"group/docs\" }}"
+        ))
+    }
+
+    #[test]
+    fn in_repository_local_name_ok() {
+        let config = config_with_in_repos(
+            r#"[
+                { repository_path = "repo" },
+                { repository_path = "group/sub/my-repo_1.x" },
+                { repository_path = "team-a/backend", local_name = "backend-a" },
+            ]"#,
+        )
+        .expect("config to deserialize");
+
+        let local_names: Vec<_> = config.in_repos.iter().map(|r| r.local_name()).collect();
+        assert_eq!(local_names, ["repo", "my-repo_1.x", "backend-a"]);
+    }
+
+    #[test]
+    fn git_config_validate_ok() {
+        for in_repos in [
+            "[]",
+            r#"[{ repository_path = "group/service" }, { repository_path = "group/web" }]"#,
+            // same last segment, told apart by local_name
+            r#"[{ repository_path = "team-a/backend" },
+                { repository_path = "team-b/backend", local_name = "backend-b" }]"#,
+            // same repository twice, on different branches
+            r#"[{ repository_path = "group/repo", source_branch = "main" },
+                { repository_path = "group/repo", source_branch = "release", local_name = "repo-release" }]"#,
+        ] {
+            let config = config_with_in_repos(in_repos).expect("config to deserialize");
+            config
+                .validate()
+                .unwrap_or_else(|e| panic!("{in_repos} to be valid: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn git_config_validate_err_when_local_names_clash() {
+        for (in_repos, expected_in_err) in [
+            (
+                r#"[{ repository_path = "team-a/backend" }, { repository_path = "team-b/backend" }]"#,
+                "\"team-a/backend\" and \"team-b/backend\" would both be cloned into in/backend",
+            ),
+            (
+                r#"[{ repository_path = "group/repo", source_branch = "main" },
+                    { repository_path = "group/repo", source_branch = "release" }]"#,
+                "would both be cloned into in/repo",
+            ),
+            (
+                r#"[{ repository_path = "group/web" },
+                    { repository_path = "group/service", local_name = "web" }]"#,
+                "would both be cloned into in/web",
+            ),
+            (
+                r#"[{ repository_path = "group/backend" }, { repository_path = "other/Backend" }]"#,
+                "would both be cloned into in/Backend",
+            ),
+        ] {
+            let config = config_with_in_repos(in_repos).expect("config to deserialize");
+            let err = config.validate().expect_err("clash to be rejected");
+            assert!(
+                err.to_string().contains(expected_in_err),
+                "{expected_in_err:?} not in {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_config_validate_err_when_invalid_path_or_local_name() {
+        for in_repos in [
+            r#"[{ repository_path = "group/repo/" }]"#,
+            r#"[{ repository_path = "../repo" }]"#,
+            r#"[{ repository_path = "group/repo", local_name = "" }]"#,
+            r#"[{ repository_path = "group/repo", local_name = "." }]"#,
+            r#"[{ repository_path = "group/repo", local_name = ".." }]"#,
+            r#"[{ repository_path = "group/repo", local_name = "a/b" }]"#,
+            r#"[{ repository_path = "group/repo", local_name = "../escape" }]"#,
+            r#"[{ repository_path = "group/repo", local_name = "/abs" }]"#,
+            r#"[{ repository_path = "group/repo", local_name = "re po" }]"#,
+            r#"[{ repository_path = "group/repo", local_name = ".git" }]"#,
+            r#"[{ repository_path = "group/repo", local_name = ".GIT" }]"#,
+            r#"[{ repository_path = "group/.git" }]"#,
+        ] {
+            let config = config_with_in_repos(in_repos).expect("config to deserialize");
+            assert!(config.validate().is_err(), "{in_repos} must be rejected");
+        }
+    }
+
+    #[test]
+    fn git_config_validate_err_when_out_repo_path_is_invalid() {
+        let mut config = config_with_in_repos("[]").expect("config to deserialize");
+        config.out_repo.repository_path = "//evil.net/docs".to_string();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn build_clone_args_ok_with_local_name() {
+        assert_eq!(
+            build_clone_args(REPO_URL.to_string(), Some("main"), Some("backend-a")),
+            ["clone", "--branch=main", "--", REPO_URL, "backend-a"]
+        );
+    }
+
+    #[test]
+    fn run_git_ok_clones_same_repo_into_different_local_names() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+        let target = tempfile::tempdir().expect("to create a temp dir for the clones");
+
+        for (branch, local_name) in [("main", "repo-main"), ("develop", "repo-develop")] {
+            let args = build_clone_args(source.to_string(), Some(branch), Some(local_name));
+            run_git(target.path(), &args, isolated_envs()).expect("clone to succeed");
+        }
+
+        for (branch, local_name) in [("main", "repo-main"), ("develop", "repo-develop")] {
+            assert_eq!(
+                git_ok(
+                    &target.path().join(local_name),
+                    &["branch", "--show-current"]
+                ),
+                branch
+            );
+        }
     }
 }

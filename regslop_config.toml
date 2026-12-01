@@ -4,6 +4,8 @@ provider = "github"
 base_url = "https://github.com"
 # required: set the token here or via the env var REGSLOP_GIT__TOKEN
 # token = "..."
+# each repo is cloned into in/<last segment of repository_path>. set the optional local_name to
+# choose another folder name, needed when two entries would end up in the same folder
 in_repos = [
     { repository_path = "example-org/inventory-service", source_branch = "main" },
     { repository_path = "example-org/inventory-web", source_branch = "main" },
