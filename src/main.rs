@@ -57,6 +57,9 @@ fn clone_repos(git_config: &git::GitConfig, sandbox: &util::Sandbox) -> anyhow::
             &sandbox.in_dir,
             &repo.repository_path,
             repo.source_branch.as_deref(),
+            // explicit even without local_name, so the clone ends up exactly where validate
+            // checked it. the default is the directory git would pick anyway
+            Some(repo.local_name()),
         )?;
     }
     let out_repo = &git_config.out_repo;
@@ -65,6 +68,7 @@ fn clone_repos(git_config: &git::GitConfig, sandbox: &util::Sandbox) -> anyhow::
         &sandbox.out_dir,
         &out_repo.repository_path,
         out_repo.source_branch.as_deref(),
+        None,
     )
 }
 
@@ -85,6 +89,7 @@ fn load_config(config_path: &Path) -> anyhow::Result<Config> {
         "bedrock token is empty, set `token` in [bedrock] of the config file or the env var \
          REGSLOP_BEDROCK__TOKEN"
     );
+    config.git.validate().context("invalid [git] config")?;
 
     Ok(config)
 }
@@ -107,8 +112,12 @@ mod tests {
 
     #[test]
     fn committed_config_deserializes() {
-        Figment::from(Toml::string(CONFIG))
+        let config = Figment::from(Toml::string(CONFIG))
             .extract::<Config>()
             .expect("committed config to match the config structs");
+        config
+            .git
+            .validate()
+            .expect("committed git config to be valid");
     }
 }

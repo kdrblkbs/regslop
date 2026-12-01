@@ -30,6 +30,15 @@ regslop reads its config from `./regslop_config.toml` in its working directory a
 
 Adjust `regslop_config.toml` to your repositories and prompts. The two required tokens can be set either in the file (`token` in `[git]` and in `[bedrock]`) or as environment variables, see below.
 
+**Source repository folders.** Each entry in `in_repos` is cloned into `regslop_sandbox/in/<name>`, where `<name>` is the last segment of `repository_path` (`example-org/inventory-service` goes to `in/inventory-service`). These are the paths your task prompt refers to. If two entries end up with the same name, e.g. `team-a/backend` and `team-b/backend`, or the same repository on two branches, set `local_name` on one of them; otherwise regslop refuses to start. Names are compared case-insensitively.
+
+```toml
+in_repos = [
+    { repository_path = "team-a/backend" },                           # in/backend
+    { repository_path = "team-b/backend", local_name = "backend-b" }, # in/backend-b
+]
+```
+
 **Environment variables.** Every config value can also be set via an environment variable, which overrides the config file. The name is `REGSLOP_` followed by the TOML path in upper case, with `__` (two underscores) between table and key:
 
 ```sh
