@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::Context;
 use anyhow::ensure;
@@ -13,12 +14,17 @@ use serde::Deserialize;
 mod converse;
 mod git;
 mod harness;
+mod log;
 mod tools;
+mod transcript;
 mod util;
 
 const SANDBOX_ROOT: &str = "./regslop_sandbox";
 const SANDBOX_IN: &str = "in";
 const SANDBOX_OUT: &str = "out";
+// next to the sandbox, not inside it: the sandbox root is the root of the model's file tools, and
+// the model shouldn't read (or overwrite) its own transcript
+const TRANSCRIPT_PATH: &str = "./regslop_transcript.json";
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -94,14 +100,26 @@ fn load_config(config_path: &Path) -> anyhow::Result<Config> {
     Ok(config)
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // errors can carry untrusted text, e.g. a response body or a model's content block.
+            // {e:#} puts the whole chain on one line, escape_untrusted keeps it there
+            eprintln!("Error: {}", log::escape_untrusted(&format!("{e:#}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = load_config(&args.config)?;
 
     let sandbox = util::prepare_sandbox(SANDBOX_ROOT, SANDBOX_IN, SANDBOX_OUT)?;
     clone_repos(&config.git, &sandbox)?;
 
-    harness::run(&sandbox.root, &config.bedrock)
+    harness::run(&sandbox.root, Path::new(TRANSCRIPT_PATH), &config.bedrock)
 }
 
 #[cfg(test)]
