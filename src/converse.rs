@@ -224,6 +224,24 @@ pub(crate) enum StopReason {
     Unknown,
 }
 
+impl StopReason {
+    /// The wire name, for logging. `Unknown` has lost the original value.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            StopReason::EndTurn => "end_turn",
+            StopReason::ToolUse => "tool_use",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::StopSequence => "stop_sequence",
+            StopReason::GuardrailIntervened => "guardrail_intervened",
+            StopReason::ContentFiltered => "content_filtered",
+            StopReason::MalformedModelOutput => "malformed_model_output",
+            StopReason::MalformedToolUse => "malformed_tool_use",
+            StopReason::ModelContextWindowExceeded => "model_context_window_exceeded",
+            StopReason::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Usage {
@@ -241,4 +259,29 @@ pub(crate) struct Usage {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Metrics {
     pub(crate) latency_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_reason_as_str_matches_the_wire_name() {
+        let reasons = [
+            StopReason::EndTurn,
+            StopReason::ToolUse,
+            StopReason::MaxTokens,
+            StopReason::StopSequence,
+            StopReason::GuardrailIntervened,
+            StopReason::ContentFiltered,
+            StopReason::MalformedModelOutput,
+            StopReason::MalformedToolUse,
+            StopReason::ModelContextWindowExceeded,
+        ];
+        for reason in reasons {
+            let parsed: StopReason = serde_json::from_value(Value::from(reason.as_str()))
+                .expect("the wire name to deserialize");
+            assert_eq!(parsed, reason, "{}", reason.as_str());
+        }
+    }
 }

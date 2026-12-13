@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-const TOOL_LIST: &str = "list_files";
-const TOOL_READ: &str = "read_file";
-const TOOL_WRITE: &str = "write_file";
+pub(crate) const TOOL_LIST: &str = "list_files";
+pub(crate) const TOOL_READ: &str = "read_file";
+pub(crate) const TOOL_WRITE: &str = "write_file";
 
 pub(crate) struct Tool {
     pub description: String,
