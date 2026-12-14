@@ -1,9 +1,12 @@
 use std::fs::File;
+use std::io::Read;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
+use regex::Regex;
+use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -11,6 +14,15 @@ use serde_json::json;
 pub(crate) const TOOL_LIST: &str = "list_files";
 pub(crate) const TOOL_READ: &str = "read_file";
 pub(crate) const TOOL_WRITE: &str = "write_file";
+pub(crate) const TOOL_GREP: &str = "grep";
+
+// the grep description and result notes mention these limits, keep them in sync.
+// keeps the tool result small enough for the context, the model can narrow pattern, path or include
+const GREP_MAX_MATCHES: usize = 200;
+// long lines are mostly minified or generated code, an excerpt around the match is enough
+const GREP_MAX_LINE_BYTES: usize = 256;
+// bigger files are mostly generated code, bundles or data, which cost time and memory to search
+const GREP_MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct Tool {
     pub description: String,
@@ -18,7 +30,6 @@ pub(crate) struct Tool {
 }
 
 // TODO: we need more tools.
-// * something like grep
 // * something to create patches (aka small writes in files)
 // * generally improve read and list, refer to todos below
 pub(crate) fn get_all() -> Vec<(String, Tool)> {
@@ -70,6 +81,32 @@ pub(crate) fn get_all() -> Vec<(String, Tool)> {
                 }),
             },
         ),
+        (
+            TOOL_GREP.to_string(),
+            Tool {
+                description:
+                    "Search file contents with a regular expression, recursively. Use it to \
+                    find where something is defined or mentioned before reading files. Prints \
+                    one line per matching line as path:line_number:line, paths are relative to \
+                    your working directory. The pattern uses Rust regex syntax, e.g. \
+                    'TODO|FIXME' or 'fn\\s+main'; escape characters like . ( [ { with a \
+                    backslash to match them literally. Lines are matched one by one, so a \
+                    pattern can't span lines. .git, target and .env are skipped, as are binary \
+                    files and files larger than 1 MiB. At most 200 matches are shown, lines \
+                    longer than 256 bytes are shortened around the match."
+                        .to_string(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Regular expression in Rust regex syntax, e.g. 'TODO|FIXME' or 'fn\\s+main'"},
+                        "path": {"type": "string", "description": "Directory to search recursively or a single file, e.g. 'in/<repo>' or 'in/<repo>/src/main.rs'. Defaults to '.'"},
+                        "case_insensitive": {"type": "boolean", "description": "Ignore upper and lower case. Defaults to false"},
+                        "include": {"type": "string", "description": "Only search files whose name matches this glob, * matches any characters and ? a single one, e.g. '*.rs' or 'Cargo.*'"}
+                    },
+                    "required": ["pattern"]
+                }),
+            },
+        ),
     ]
 }
 
@@ -84,6 +121,16 @@ struct PathArgs {
 struct WriteArgs {
     path: String,
     contents: String,
+}
+
+// the optional fields are Options, so an explicit null from the model counts as not set
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrepArgs {
+    pattern: String,
+    path: Option<String>,
+    case_insensitive: Option<bool>,
+    include: Option<String>,
 }
 
 fn ensure_not_in_git_dir(sandbox_root: &Path, resolved: &Path, path: &Path) -> anyhow::Result<()> {
@@ -147,6 +194,10 @@ pub(crate) fn run(sandbox_root: &Path, name: &str, args: Value) -> anyhow::Resul
                 .join(file_name);
             ensure_not_in_git_dir(sandbox_root, &target, path_from_args).map_err(cannot_write)?;
             write_file(&target, &args.contents)
+        }
+        TOOL_GREP => {
+            let args: GrepArgs = serde_json::from_value(args)?;
+            grep(sandbox_root, &args)
         }
         _ => anyhow::bail!("no tool for {name} with args {args}"),
     }
@@ -214,11 +265,295 @@ fn read_dir_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn grep(sandbox_root: &Path, args: &GrepArgs) -> anyhow::Result<String> {
+    let path = args.path.as_deref().unwrap_or(".");
+    let regex = RegexBuilder::new(&args.pattern)
+        .case_insensitive(args.case_insensitive.unwrap_or(false))
+        .build()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "invalid pattern '{}', expected Rust regex syntax, e.g. 'TODO|FIXME' or 'fn\\s+main': {e}",
+                args.pattern
+            )
+        })?;
+    let include = args.include.as_deref().map(glob_to_regex).transpose()?;
+    let resolved = resolve_in_sandbox(sandbox_root, Path::new(path))
+        .map_err(|e| anyhow::anyhow!("cannot search '{path}': {e}"))?;
+
+    let mut summary = GrepSummary::default();
+    let mut files = Vec::new();
+    if resolved.is_dir() {
+        collect_grep_files(sandbox_root, &resolved, &mut files, &mut summary.unreadable);
+    } else if resolved.is_file() {
+        files.push(GrepFile {
+            display: relative_to(sandbox_root, &resolved),
+            open: resolved,
+        });
+    } else {
+        anyhow::bail!("cannot search '{path}': not a regular file or directory");
+    }
+    // same order as the listing, independent of the order read_dir returns entries in
+    files.sort_by(|a, b| a.display.cmp(&b.display));
+
+    for file in &files {
+        let name = file
+            .display
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if include
+            .as_ref()
+            .is_none_or(|include| include.is_match(&name))
+        {
+            grep_file(file, &regex, &mut summary);
+        }
+    }
+    Ok(summary.format(&args.pattern, path))
+}
+
+// a file to search. open is the path to read, display the path to show to the model: relative to
+// the sandbox root and, for symlinks, the link instead of its target
+struct GrepFile {
+    open: PathBuf,
+    display: PathBuf,
+}
+
+#[derive(Default)]
+struct GrepSummary {
+    lines: Vec<String>,
+    matches: usize,
+    files_with_matches: usize,
+    files_searched: usize,
+    skipped_binary: usize,
+    skipped_large: usize,
+    unreadable: Vec<String>,
+}
+
+impl GrepSummary {
+    fn format(&self, pattern: &str, path: &str) -> String {
+        let mut out = if self.matches == 0 {
+            vec![format!(
+                "no matches for '{pattern}' in '{path}' ({} searched)",
+                plural(self.files_searched, "file", "files")
+            )]
+        } else {
+            self.lines.clone()
+        };
+        if self.matches > self.lines.len() {
+            out.push(format!(
+                "[results truncated: {} in {}, showing the first {}. narrow the pattern, path or \
+                include to see the rest]",
+                plural(self.matches, "match", "matches"),
+                plural(self.files_with_matches, "file", "files"),
+                self.lines.len()
+            ));
+        }
+        if self.skipped_binary > 0 {
+            out.push(format!(
+                "[skipped {} that are binary or not UTF-8]",
+                plural(self.skipped_binary, "file", "files")
+            ));
+        }
+        if self.skipped_large > 0 {
+            out.push(format!(
+                "[skipped {} larger than 1 MiB, use read_file on them if needed]",
+                plural(self.skipped_large, "file", "files")
+            ));
+        }
+        if let Some(first) = self.unreadable.first() {
+            out.push(format!(
+                "[skipped {} that could not be read, e.g. {first}]",
+                plural(self.unreadable.len(), "entry", "entries")
+            ));
+        }
+        out.join("\n")
+    }
+}
+
+fn plural(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+fn unreadable_note(display: &Path, e: &std::io::Error) -> String {
+    // the sandbox root itself is the empty relative path
+    let display = if display.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        display
+    };
+    format!("'{}': {e}", display.display())
+}
+
+fn relative_to(sandbox_root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(sandbox_root)
+        .unwrap_or(path)
+        .to_path_buf()
+}
+
+// translates a file name glob to an anchored regex, so no glob crate is needed. * and ? are the
+// only wildcards, everything else matches literally
+fn glob_to_regex(glob: &str) -> anyhow::Result<Regex> {
+    if glob.contains('/') {
+        anyhow::bail!(
+            "invalid include '{glob}': it matches file names only, e.g. '*.rs', narrow the \
+            directory with path instead"
+        );
+    }
+    let mut regex = String::from("^");
+    for c in glob.chars() {
+        match c {
+            '*' => regex.push_str(".*"),
+            '?' => regex.push('.'),
+            c => regex.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    regex.push('$');
+    // (?s) lets the wildcards match a newline, which is allowed in file names
+    Regex::new(&format!("(?s){regex}"))
+        .map_err(|e| anyhow::anyhow!("invalid include '{glob}': {e}"))
+}
+
+// like read_dir_recursive, but an unreadable entry is noted instead of aborting the whole search.
+// regular files below a canonical dir in the sandbox are inside the sandbox by construction, only
+// symlinks can point elsewhere, so they are resolved and checked like a path from the model
+fn collect_grep_files(
+    sandbox_root: &Path,
+    dir: &Path,
+    out: &mut Vec<GrepFile>,
+    unreadable: &mut Vec<String>,
+) {
+    let note_unreadable = |unreadable: &mut Vec<String>, path: &Path, e: std::io::Error| {
+        unreadable.push(unreadable_note(&relative_to(sandbox_root, path), &e));
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return note_unreadable(unreadable, dir, e),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                note_unreadable(unreadable, dir, e);
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        // SKIPPED_NAMES is case-sensitive and cosmetic, but a .GIT dir is a real git dir on
+        // case-insensitive file systems, so it must never be searched
+        if SKIPPED_NAMES.iter().any(|skipped| name == *skipped) || name.eq_ignore_ascii_case(".git")
+        {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                note_unreadable(unreadable, &path, e);
+                continue;
+            }
+        };
+        // file_type() doesn't follow symlinks, so symlinked dirs won't cause loops or escapes
+        if file_type.is_dir() {
+            collect_grep_files(sandbox_root, &path, out, unreadable);
+        } else if file_type.is_file() {
+            out.push(GrepFile {
+                display: relative_to(sandbox_root, &path),
+                open: path,
+            });
+        } else if file_type.is_symlink() {
+            // targets outside the sandbox, inside .git, dangling or dirs are skipped silently,
+            // reporting them would only invite the model to try paths it can't access
+            if let Ok(target) = resolve_in_sandbox(sandbox_root, &path)
+                && target.is_file()
+            {
+                out.push(GrepFile {
+                    display: relative_to(sandbox_root, &path),
+                    open: target,
+                });
+            }
+        }
+        // anything else (fifos, sockets, devices) is skipped, reading a fifo would block forever
+    }
+}
+
+fn grep_file(file: &GrepFile, regex: &Regex, summary: &mut GrepSummary) {
+    let contents = match read_grep_file(&file.open) {
+        Ok(GrepContents::Text(contents)) => contents,
+        Ok(GrepContents::Binary) => return summary.skipped_binary += 1,
+        Ok(GrepContents::TooLarge) => return summary.skipped_large += 1,
+        Err(e) => return summary.unreadable.push(unreadable_note(&file.display, &e)),
+    };
+    summary.files_searched += 1;
+    let matches_before = summary.matches;
+    for (index, line) in contents.lines().enumerate() {
+        let Some(found) = regex.find(line) else {
+            continue;
+        };
+        summary.matches += 1;
+        // keep counting beyond the cap, so the truncation note can report the totals
+        if summary.lines.len() < GREP_MAX_MATCHES {
+            summary.lines.push(format!(
+                "{}:{}:{}",
+                file.display.display(),
+                index + 1,
+                excerpt(line, found.start())
+            ));
+        }
+    }
+    if summary.matches > matches_before {
+        summary.files_with_matches += 1;
+    }
+}
+
+enum GrepContents {
+    Text(String),
+    Binary,
+    TooLarge,
+}
+
+fn read_grep_file(path: &Path) -> std::io::Result<GrepContents> {
+    // O_NOFOLLOW like write_file: path is either a regular file found by the walk or an already
+    // resolved symlink target, so a symlink here means it was swapped in after the check
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.len() > GREP_MAX_FILE_BYTES {
+        return Ok(GrepContents::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    // take() guards against files that grew after the size check
+    file.take(GREP_MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > GREP_MAX_FILE_BYTES {
+        return Ok(GrepContents::TooLarge);
+    }
+    // a NUL byte is valid UTF-8 but practically never part of a text file
+    if bytes.contains(&0) {
+        return Ok(GrepContents::Binary);
+    }
+    Ok(String::from_utf8(bytes).map_or(GrepContents::Binary, GrepContents::Text))
+}
+
+// shortens a long line to a window that starts a bit before the match, so the match stays visible
+// even in minified files. cuts on char boundaries, slicing inside a UTF-8 char would panic
+fn excerpt(line: &str, match_start: usize) -> String {
+    if line.len() <= GREP_MAX_LINE_BYTES {
+        return line.to_string();
+    }
+    let start = line.floor_char_boundary(match_start.saturating_sub(GREP_MAX_LINE_BYTES / 4));
+    let end = line.floor_char_boundary(start + GREP_MAX_LINE_BYTES);
+    let prefix = if start > 0 { "..." } else { "" };
+    let suffix = if end < line.len() { "..." } else { "" };
+    format!("{prefix}{}{suffix}", &line[start..end])
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
 
     use tempfile::TempDir;
@@ -258,6 +593,10 @@ mod tests {
 
         fn write(&self, path: &str, contents: &str) -> anyhow::Result<String> {
             self.run(TOOL_WRITE, json!({"path": path, "contents": contents}))
+        }
+
+        fn grep(&self, args: Value) -> anyhow::Result<String> {
+            self.run(TOOL_GREP, args)
         }
 
         fn join(&self, path: impl AsRef<Path>) -> PathBuf {
@@ -313,6 +652,16 @@ mod tests {
             .collect()
     }
 
+    // the output lines of a grep that is expected to succeed
+    fn grepped(tmp: &TestDirs, args: Value) -> Vec<String> {
+        let call = format!("grep with {args}");
+        tmp.grep(args)
+            .unwrap_or_else(|e| panic!("{call} to succeed: {e}"))
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
     // get_all and run
 
     #[test]
@@ -320,7 +669,7 @@ mod tests {
         let tools = get_all();
 
         let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, [TOOL_LIST, TOOL_READ, TOOL_WRITE]);
+        assert_eq!(names, [TOOL_LIST, TOOL_READ, TOOL_WRITE, TOOL_GREP]);
         for (name, tool) in &tools {
             assert!(!tool.description.is_empty(), "{name} has no description");
             assert_eq!(tool.schema["type"], "object", "{name}");
@@ -393,6 +742,17 @@ mod tests {
                 TOOL_WRITE,
                 json!({"path": "a", "content": "overwritten"}),
                 "unknown field `content`",
+            ),
+            (TOOL_GREP, json!({"path": "a"}), "missing field `pattern`"),
+            (
+                TOOL_GREP,
+                json!({"pattern": "a", "paths": "a"}),
+                "unknown field `paths`",
+            ),
+            (
+                TOOL_GREP,
+                json!({"pattern": "a", "case_insensitive": "yes"}),
+                "invalid type",
             ),
         ];
         for (name, args, expected) in cases {
@@ -809,6 +1169,537 @@ mod tests {
         let tmp = TestDirs::new();
 
         assert!(tmp.list("missing").is_err());
+    }
+
+    // grep
+
+    #[test]
+    fn grep_ok_prints_relative_path_line_number_and_line() {
+        let tmp = TestDirs::new();
+        tmp.create(
+            "in/repo/src/main.rs",
+            "use std::fs;\n\nfn main() {\n    run();\n}\n",
+        );
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": r"fn \w+|run"})),
+            [
+                "in/repo/src/main.rs:3:fn main() {",
+                "in/repo/src/main.rs:4:    run();"
+            ]
+        );
+    }
+
+    #[test]
+    fn grep_ok_sorted_like_the_listing() {
+        let tmp = TestDirs::new();
+        for path in ["b.txt", "c/d/e", "a.txt", "A.txt", "a/b"] {
+            tmp.create(path, "hit\nmiss\nhit");
+        }
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": "hit"})),
+            [
+                "A.txt:1:hit",
+                "A.txt:3:hit",
+                "a/b:1:hit",
+                "a/b:3:hit",
+                "a.txt:1:hit",
+                "a.txt:3:hit",
+                "b.txt:1:hit",
+                "b.txt:3:hit",
+                "c/d/e:1:hit",
+                "c/d/e:3:hit"
+            ]
+        );
+    }
+
+    #[test]
+    fn grep_ok_with_path() {
+        let tmp = TestDirs::new();
+        tmp.create("top.txt", "hit");
+        tmp.create("sub/inner.txt", "hit");
+        tmp.create("sub/other.txt", "hit");
+
+        let cases = [
+            (
+                json!({"pattern": "hit"}),
+                vec![
+                    "sub/inner.txt:1:hit",
+                    "sub/other.txt:1:hit",
+                    "top.txt:1:hit",
+                ],
+            ),
+            (
+                json!({"pattern": "hit", "path": null}),
+                vec![
+                    "sub/inner.txt:1:hit",
+                    "sub/other.txt:1:hit",
+                    "top.txt:1:hit",
+                ],
+            ),
+            (
+                json!({"pattern": "hit", "path": ""}),
+                vec![
+                    "sub/inner.txt:1:hit",
+                    "sub/other.txt:1:hit",
+                    "top.txt:1:hit",
+                ],
+            ),
+            (
+                json!({"pattern": "hit", "path": "sub"}),
+                vec!["sub/inner.txt:1:hit", "sub/other.txt:1:hit"],
+            ),
+            (
+                json!({"pattern": "hit", "path": "./sub/"}),
+                vec!["sub/inner.txt:1:hit", "sub/other.txt:1:hit"],
+            ),
+            (
+                json!({"pattern": "hit", "path": "sub/inner.txt"}),
+                vec!["sub/inner.txt:1:hit"],
+            ),
+            (
+                json!({"pattern": "hit", "path": "sub/../top.txt"}),
+                vec!["top.txt:1:hit"],
+            ),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(grepped(&tmp, args.clone()), expected, "grep with {args}");
+        }
+    }
+
+    #[test]
+    fn grep_ok_with_absolute_path_inside_root() {
+        let tmp = TestDirs::new();
+        tmp.create("sub/inner.txt", "hit");
+
+        let path = tmp.join("sub");
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": "hit", "path": path_str(&path)})),
+            ["sub/inner.txt:1:hit"]
+        );
+    }
+
+    #[test]
+    fn grep_ok_case_insensitive() {
+        let tmp = TestDirs::new();
+        tmp.create("a.txt", "TODO upper\ntodo lower\nnothing");
+
+        let cases = [
+            (json!({"pattern": "todo"}), vec!["a.txt:2:todo lower"]),
+            (
+                json!({"pattern": "todo", "case_insensitive": false}),
+                vec!["a.txt:2:todo lower"],
+            ),
+            (
+                json!({"pattern": "todo", "case_insensitive": true}),
+                vec!["a.txt:1:TODO upper", "a.txt:2:todo lower"],
+            ),
+            (
+                json!({"pattern": "(?i)todo"}),
+                vec!["a.txt:1:TODO upper", "a.txt:2:todo lower"],
+            ),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(grepped(&tmp, args.clone()), expected, "grep with {args}");
+        }
+    }
+
+    #[test]
+    fn grep_ok_with_include() {
+        let tmp = TestDirs::new();
+        for path in [
+            "src/main.rs",
+            "src/lib.rs",
+            "src/main.rs.bak",
+            "Cargo.toml",
+            "Cargo.lock",
+            "docs/a.md",
+            "ars",
+        ] {
+            tmp.create(path, "hit");
+        }
+
+        let cases = [
+            ("*.rs", vec!["src/lib.rs:1:hit", "src/main.rs:1:hit"]),
+            ("Cargo.*", vec!["Cargo.lock:1:hit", "Cargo.toml:1:hit"]),
+            ("?ain.rs", vec!["src/main.rs:1:hit"]),
+            ("a.md", vec!["docs/a.md:1:hit"]),
+            // . is literal, not a regex wildcard
+            ("a.s", vec![]),
+        ];
+        for (include, expected) in cases {
+            let output = tmp
+                .grep(json!({"pattern": "hit", "include": include}))
+                .unwrap_or_else(|e| panic!("grep with include '{include}' to succeed: {e}"));
+            let lines: Vec<&str> = output
+                .lines()
+                .filter(|line| line.ends_with(":hit"))
+                .collect();
+            assert_eq!(lines, expected, "include '{include}'");
+        }
+    }
+
+    #[test]
+    fn grep_ok_without_matches_says_so() {
+        let tmp = TestDirs::new();
+        tmp.create("sub/a.txt", "nothing");
+        tmp.create("sub/b.txt", "nothing");
+
+        assert_eq!(
+            tmp.grep(json!({"pattern": "hit", "path": "sub"}))
+                .expect("grep to succeed"),
+            "no matches for 'hit' in 'sub' (2 files searched)"
+        );
+        assert_eq!(
+            tmp.grep(json!({"pattern": "hit", "path": "sub/a.txt"}))
+                .expect("grep to succeed"),
+            "no matches for 'hit' in 'sub/a.txt' (1 file searched)"
+        );
+    }
+
+    #[test]
+    fn grep_ok_with_empty_dir_says_so() {
+        let tmp = TestDirs::new();
+
+        assert_eq!(
+            tmp.grep(json!({"pattern": "hit"}))
+                .expect("grep to succeed"),
+            "no matches for 'hit' in '.' (0 files searched)"
+        );
+    }
+
+    #[test]
+    fn grep_ok_with_crlf_line_endings() {
+        let tmp = TestDirs::new();
+        tmp.create("a.txt", "first\r\nhit\r\n");
+
+        assert_eq!(grepped(&tmp, json!({"pattern": "hit$"})), ["a.txt:2:hit"]);
+    }
+
+    #[test]
+    fn grep_ok_skips_names_from_skip_list_at_any_depth() {
+        let tmp = TestDirs::new();
+        for path in [
+            ".git/config",
+            ".GIT/config",
+            "target/debug/regslop",
+            ".env",
+            "sub/.git/HEAD",
+            "sub/.Git/HEAD",
+            "sub/target/x",
+            "sub/.env",
+            ".envrc",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            "sub/file",
+        ] {
+            tmp.create(path, "hit");
+        }
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": "hit"})),
+            [
+                ".envrc:1:hit",
+                ".github/workflows/ci.yml:1:hit",
+                ".gitignore:1:hit",
+                "sub/file:1:hit"
+            ]
+        );
+    }
+
+    #[test]
+    fn grep_ok_skips_binary_and_non_utf8_files_with_a_note() {
+        let tmp = TestDirs::new();
+        tmp.create("text.txt", "hit");
+        fs::write(tmp.join("binary"), b"hit\0hit").expect("to create the binary file");
+        fs::write(tmp.join("latin1.txt"), b"hit \xe9").expect("to create the latin1 file");
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": "hit"})),
+            [
+                "text.txt:1:hit",
+                "[skipped 2 files that are binary or not UTF-8]"
+            ]
+        );
+    }
+
+    #[test]
+    fn grep_ok_skips_files_larger_than_the_limit_with_a_note() {
+        let tmp = TestDirs::new();
+        let max = usize::try_from(GREP_MAX_FILE_BYTES).expect("limit to fit in usize");
+        tmp.create("at_limit.txt", &format!("hit{}", "x".repeat(max - 3)));
+        tmp.create("too_large.txt", &format!("hit{}", "x".repeat(max - 2)));
+
+        let output = tmp
+            .grep(json!({"pattern": "^hit"}))
+            .expect("grep to succeed");
+
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        assert!(lines[0].starts_with("at_limit.txt:1:hit"), "{output}");
+        assert_eq!(
+            lines[1],
+            "[skipped 1 file larger than 1 MiB, use read_file on them if needed]"
+        );
+    }
+
+    #[test]
+    fn grep_ok_shortens_long_lines_around_the_match() {
+        let tmp = TestDirs::new();
+        let max = GREP_MAX_LINE_BYTES;
+        // '€' is 3 bytes, so the cut points fall inside chars unless they are moved to a boundary
+        let at_start = format!("hit{}", "€".repeat(max));
+        let in_the_middle = format!("{}hit{}", "€".repeat(max), "€".repeat(max));
+        let at_end = format!("{}hit", "€".repeat(max));
+        let exactly_max = format!("hit{}", "x".repeat(max - 3));
+        tmp.create("start.txt", &at_start);
+        tmp.create("middle.txt", &in_the_middle);
+        tmp.create("end.txt", &at_end);
+        tmp.create("max.txt", &exactly_max);
+
+        let lines = grepped(&tmp, json!({"pattern": "hit"}));
+
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        for line in &lines {
+            let (_, text) = line.split_once(":1:").expect("line to have a line number");
+            assert!(text.contains("hit"), "the match is cut off in '{line}'");
+            let shortened = text.trim_start_matches("...").trim_end_matches("...");
+            assert!(
+                shortened.len() <= max,
+                "'{line}' is longer than {max} bytes"
+            );
+        }
+        // the window starts max / 4 = 64 bytes before the match, that is inside a '€', so it
+        // moves back to the boundary 66 bytes, or 22 chars, before the match
+        assert_eq!(lines[0], format!("end.txt:1:...{}hit", "€".repeat(22)));
+        assert_eq!(lines[1], format!("max.txt:1:{exactly_max}"));
+        assert!(lines[2].starts_with("middle.txt:1:...€"), "{}", lines[2]);
+        assert!(lines[2].ends_with("€..."), "{}", lines[2]);
+        assert!(lines[3].starts_with("start.txt:1:hit€"), "{}", lines[3]);
+        assert!(lines[3].ends_with("€..."), "{}", lines[3]);
+    }
+
+    #[test]
+    fn grep_ok_caps_matches_and_reports_the_totals() {
+        let tmp = TestDirs::new();
+        let hits = "hit\n".repeat(GREP_MAX_MATCHES);
+        tmp.create("a.txt", &hits);
+        tmp.create("b.txt", &hits);
+        tmp.create("c.txt", "miss");
+
+        let lines = grepped(&tmp, json!({"pattern": "hit"}));
+
+        assert_eq!(lines.len(), GREP_MAX_MATCHES + 1);
+        assert!(
+            lines[..GREP_MAX_MATCHES]
+                .iter()
+                .all(|line| line.starts_with("a.txt:"))
+        );
+        assert_eq!(
+            lines[GREP_MAX_MATCHES],
+            format!(
+                "[results truncated: {} matches in 2 files, showing the first {GREP_MAX_MATCHES}. \
+                narrow the pattern, path or include to see the rest]",
+                2 * GREP_MAX_MATCHES
+            )
+        );
+    }
+
+    #[test]
+    fn grep_ok_with_exactly_the_max_matches_is_not_truncated() {
+        let tmp = TestDirs::new();
+        tmp.create("a.txt", &"hit\n".repeat(GREP_MAX_MATCHES));
+
+        let lines = grepped(&tmp, json!({"pattern": "hit"}));
+
+        assert_eq!(lines.len(), GREP_MAX_MATCHES);
+        assert!(lines.iter().all(|line| line.starts_with("a.txt:")));
+    }
+
+    #[test]
+    fn grep_ok_with_non_utf8_names() {
+        let tmp = TestDirs::new();
+        tmp.create(OsStr::from_bytes(b"\xff.txt"), "hit");
+        tmp.create(
+            Path::new(OsStr::from_bytes(b"\xfe")).join(".git/HEAD"),
+            "hit",
+        );
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": "hit"})),
+            ["\u{FFFD}.txt:1:hit"]
+        );
+    }
+
+    #[test]
+    fn grep_ok_through_symlinked_file_inside_root_shows_the_link() {
+        let tmp = TestDirs::new();
+        tmp.create("docs/README.md", "hit");
+        symlink("docs/README.md", tmp.join("link.md")).expect("to create the symlink");
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": "hit"})),
+            ["docs/README.md:1:hit", "link.md:1:hit"]
+        );
+    }
+
+    #[test]
+    fn grep_ok_does_not_follow_symlinked_dirs() {
+        let tmp = TestDirs::new();
+        tmp.create("sub/file.txt", "hit");
+        symlink(tmp.outside(""), tmp.join("outside_link")).expect("to create the symlink");
+        symlink("sub", tmp.join("inside_link")).expect("to create the symlink");
+        symlink(".", tmp.join("loop")).expect("to create the symlink loop");
+
+        assert_eq!(
+            grepped(&tmp, json!({"pattern": "hit|secret"})),
+            ["sub/file.txt:1:hit"]
+        );
+    }
+
+    #[test]
+    fn grep_ok_skips_symlinked_files_outside_root_in_git_dir_or_dangling() {
+        let tmp = TestDirs::new();
+        create_repo(&tmp);
+        tmp.create("file.txt", "secret");
+        symlink(tmp.outside("secret"), tmp.join("outside_link")).expect("to create the symlink");
+        symlink("repo/.git/config", tmp.join("git_link")).expect("to create the symlink");
+        symlink(tmp.outside("missing"), tmp.join("dangling")).expect("to create the symlink");
+
+        assert_eq!(
+            tmp.grep(json!({"pattern": "secret|original"}))
+                .expect("grep to succeed"),
+            "file.txt:1:secret"
+        );
+    }
+
+    #[test]
+    fn grep_ok_skips_fifos_instead_of_blocking() {
+        let tmp = TestDirs::new();
+        tmp.create("file.txt", "hit");
+        let fifo = std::ffi::CString::new(tmp.join("fifo").into_os_string().into_vec())
+            .expect("path without NUL");
+        // SAFETY: fifo is a valid NUL terminated path
+        let created = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+        assert_eq!(created, 0, "to create the fifo");
+
+        assert_eq!(grepped(&tmp, json!({"pattern": "hit"})), ["file.txt:1:hit"]);
+        assert_err_contains(
+            tmp.grep(json!({"pattern": "hit", "path": "fifo"})),
+            "cannot search 'fifo': not a regular file or directory",
+            "fifo",
+        );
+    }
+
+    #[test]
+    fn grep_ok_continues_after_unreadable_entries_with_a_note() {
+        // root can read anything, so the permissions below wouldn't make anything unreadable
+        // SAFETY: geteuid has no preconditions
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TestDirs::new();
+        tmp.create("a/locked/file.txt", "hit");
+        tmp.create("b.txt", "hit");
+        tmp.create("c.txt", "hit");
+        fs::set_permissions(tmp.join("a/locked"), fs::Permissions::from_mode(0o000))
+            .expect("to lock the dir");
+        fs::set_permissions(tmp.join("c.txt"), fs::Permissions::from_mode(0o000))
+            .expect("to lock the file");
+
+        let lines = grepped(&tmp, json!({"pattern": "hit"}));
+
+        fs::set_permissions(tmp.join("a/locked"), fs::Permissions::from_mode(0o700))
+            .expect("to unlock the dir so the temp dir can be removed");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], "b.txt:1:hit");
+        assert!(
+            lines[1].starts_with("[skipped 2 entries that could not be read, e.g. 'a/locked': "),
+            "{}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn grep_err_when_pattern_is_invalid() {
+        let tmp = TestDirs::new();
+        tmp.create("a.txt", "hit");
+
+        for pattern in ["(unclosed", "[a-", "a{2,1}", r"\p{Nope}"] {
+            assert_err_contains(
+                tmp.grep(json!({"pattern": pattern})),
+                &format!("invalid pattern '{pattern}', expected Rust regex syntax"),
+                pattern,
+            );
+        }
+    }
+
+    #[test]
+    fn grep_err_when_include_has_a_slash() {
+        let tmp = TestDirs::new();
+
+        assert_err_contains(
+            tmp.grep(json!({"pattern": "hit", "include": "src/*.rs"})),
+            "invalid include 'src/*.rs': it matches file names only",
+            "src/*.rs",
+        );
+    }
+
+    #[test]
+    fn grep_err_when_path_is_missing_names_the_path() {
+        let tmp = TestDirs::new();
+
+        assert_err_contains(
+            tmp.grep(json!({"pattern": "hit", "path": "missing"})),
+            "cannot search 'missing'",
+            "missing",
+        );
+    }
+
+    #[test]
+    fn grep_err_when_path_is_outside_root() {
+        let tmp = TestDirs::new();
+        fs::create_dir(tmp.join("sub")).expect("to create sub");
+        symlink(tmp.outside(""), tmp.join("linkdir")).expect("to create the symlink");
+        symlink(tmp.outside("secret"), tmp.join("link")).expect("to create the symlink");
+
+        let absolute = tmp.outside("");
+        for path in [
+            "..",
+            "../outside",
+            "../outside/secret",
+            "sub/../../outside/secret",
+            "linkdir",
+            "linkdir/secret",
+            "link",
+            path_str(&absolute),
+        ] {
+            let result = tmp.grep(json!({"pattern": "secret", "path": path}));
+            assert_err_contains(result, "access denied", path);
+        }
+    }
+
+    #[test]
+    fn grep_err_when_path_is_inside_git_dir() {
+        let tmp = TestDirs::new();
+        create_repo(&tmp);
+        tmp.create("repo/.GIT/config", "original");
+        symlink("repo/.git", tmp.join("innocent")).expect("to create the symlink");
+        symlink("repo/.git/config", tmp.join("innocent.txt")).expect("to create the symlink");
+
+        for path in [
+            "repo/.git",
+            "repo/.git/config",
+            "repo/sub/../.git",
+            "repo/.GIT",
+            "innocent",
+            "innocent.txt",
+        ] {
+            let result = tmp.grep(json!({"pattern": "original", "path": path}));
+            assert_err_contains(result, ".git", path);
+        }
     }
 
     // .git
