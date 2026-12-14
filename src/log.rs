@@ -270,6 +270,19 @@ fn str_arg<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
     input.get(name)?.as_str()
 }
 
+// Some(None) when the arg is missing or null, which the tools treat as not set, and None when it
+// has the wrong type, so the summary falls back to json
+fn optional_arg<'a, T>(
+    input: &'a Value,
+    name: &str,
+    get: impl Fn(&'a Value) -> Option<T>,
+) -> Option<Option<T>> {
+    match input.get(name) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => get(value).map(Some),
+    }
+}
+
 fn summarize_args(name: &str, input: &Value) -> String {
     summarize_known_args(name, input).unwrap_or_else(|| compact_json(input, ARGS_MAX_CHARS))
 }
@@ -287,6 +300,32 @@ fn summarize_known_args(name: &str, input: &Value) -> Option<String> {
             one_line(str_arg(input, "path")?, ARGS_MAX_CHARS),
             size(str_arg(input, "contents")?)
         )),
+        // the pattern is quoted like in the tool's own messages, it often contains spaces. the
+        // path is shown with the tool's default, the options only when they are set
+        tools::TOOL_GREP => {
+            let pattern = str_arg(input, "pattern")?;
+            let path = optional_arg(input, "path", Value::as_str)?
+                .filter(|path| !path.is_empty())
+                .unwrap_or(".");
+            let include = optional_arg(input, "include", Value::as_str)?;
+            let case_insensitive = optional_arg(input, "case_insensitive", Value::as_bool)?;
+            let mut options = Vec::new();
+            if let Some(include) = include {
+                options.push(format!("include {}", one_line(include, ARGS_MAX_CHARS)));
+            }
+            if case_insensitive == Some(true) {
+                options.push("case-insensitive".to_string());
+            }
+            let mut summary = format!(
+                "'{}' in {}",
+                one_line(pattern, ARGS_MAX_CHARS),
+                one_line(path, ARGS_MAX_CHARS)
+            );
+            if !options.is_empty() {
+                summary.push_str(&format!(" ({})", options.join(", ")));
+            }
+            Some(summary)
+        }
         _ => None,
     }
 }
@@ -671,15 +710,69 @@ mod tests {
                 r#"→ write_file {"path":"a.md"}"#.to_string(),
             ),
             (
-                tool_use("grep", json!({"pattern": "fn main", "path": "in"})),
-                r#"→ grep {"path":"in","pattern":"fn main"}"#.to_string(),
+                tool_use(
+                    tools::TOOL_GREP,
+                    json!({"pattern": "fn main", "path": "in/repo"}),
+                ),
+                "→ grep 'fn main' in in/repo".to_string(),
+            ),
+            // the path defaults to '.' like in the tool
+            (
+                tool_use(tools::TOOL_GREP, json!({"pattern": "TODO"})),
+                "→ grep 'TODO' in .".to_string(),
             ),
             (
-                tool_use("grep", json!({ "pattern": long_pattern })),
-                format!(
-                    r#"→ grep {{"pattern":"{}…"#,
-                    "x".repeat(ARGS_MAX_CHARS - 12)
+                tool_use(tools::TOOL_GREP, json!({"pattern": "TODO", "path": ""})),
+                "→ grep 'TODO' in .".to_string(),
+            ),
+            (
+                tool_use(
+                    tools::TOOL_GREP,
+                    json!({"pattern": "todo|fixme", "path": "in", "include": "*.rs",
+                           "case_insensitive": true}),
                 ),
+                "→ grep 'todo|fixme' in in (include *.rs, case-insensitive)".to_string(),
+            ),
+            // null and false mean not set, like in the tool
+            (
+                tool_use(
+                    tools::TOOL_GREP,
+                    json!({"pattern": "TODO", "path": null, "include": null,
+                           "case_insensitive": false}),
+                ),
+                "→ grep 'TODO' in .".to_string(),
+            ),
+            (
+                tool_use(tools::TOOL_GREP, json!({ "pattern": long_pattern })),
+                format!("→ grep '{}…' in .", "x".repeat(ARGS_MAX_CHARS)),
+            ),
+            (
+                tool_use(tools::TOOL_GREP, json!({"pattern": "a\n::error::b##[x]"})),
+                "→ grep 'a\\n::error::b#\\#[x]' in .".to_string(),
+            ),
+            (
+                tool_use(tools::TOOL_GREP, json!({"path": "in"})),
+                r#"→ grep {"path":"in"}"#.to_string(),
+            ),
+            (
+                tool_use(
+                    tools::TOOL_GREP,
+                    json!({"pattern": "TODO", "case_insensitive": "yes"}),
+                ),
+                r#"→ grep {"case_insensitive":"yes","pattern":"TODO"}"#.to_string(),
+            ),
+            (
+                tool_use(tools::TOOL_GREP, json!({"pattern": "TODO", "path": 1})),
+                r#"→ grep {"path":1,"pattern":"TODO"}"#.to_string(),
+            ),
+            // unknown tools fall back to json, shortened
+            (
+                tool_use("find", json!({"name": "*.md", "path": "in"})),
+                r#"→ find {"name":"*.md","path":"in"}"#.to_string(),
+            ),
+            (
+                tool_use("find", json!({ "name": long_pattern })),
+                format!(r#"→ find {{"name":"{}…"#, "x".repeat(ARGS_MAX_CHARS - 9)),
             ),
             // a path or name with a newline must not break the line
             (
@@ -850,6 +943,14 @@ mod tests {
             ))
             .expect("text to be formatted"),
             format_tool_call(&tool_use(
+                tools::TOOL_GREP,
+                json!({"pattern": "fn main", "path": "in/inventory-service", "include": "*.rs"}),
+            )),
+            format_tool_result(&tool_result(
+                "in/inventory-service/src/main.rs:12:fn main() {",
+                Some(converse::ToolStatus::Success),
+            )),
+            format_tool_call(&tool_use(
                 tools::TOOL_READ,
                 json!({"path": "in/inventory-service/README.md"}),
             )),
@@ -883,6 +984,9 @@ mod tests {
 response: tool_use · tokens: 12345 in, 234 out, 12579 total · latency: 3.2s
 assistant:
   │ Let me look at the service's README and the existing docs.
+→ grep 'fn main' in in/inventory-service (include *.rs)
+  ok · 1 line, 47 bytes
+  │ in/inventory-service/src/main.rs:12:fn main() {
 → read_file in/inventory-service/README.md
   ok · 9 lines, 98 bytes
   │ # Inventory Service
