@@ -284,7 +284,33 @@ fn optional_arg<'a, T>(
 }
 
 fn summarize_args(name: &str, input: &Value) -> String {
-    summarize_known_args(name, input).unwrap_or_else(|| compact_json(input, ARGS_MAX_CHARS))
+    summarize_known_args(name, input).unwrap_or_else(|| match name {
+        tools::TOOL_WRITE | tools::TOOL_EDIT => {
+            compact_json(&without_file_text(input), ARGS_MAX_CHARS)
+        }
+        _ => compact_json(input, ARGS_MAX_CHARS),
+    })
+}
+
+// the args of a malformed write or edit, with sizes instead of the text that was meant for the
+// file. only args known to hold no such text are kept, the text may be in a misspelled one
+fn without_file_text(input: &Value) -> Value {
+    let size_only = |value: &Value| match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(text) => Value::from(format!("({})", size(text))),
+        Value::Array(_) | Value::Object(_) => {
+            Value::from(format!("({})", size(&value.to_string())))
+        }
+    };
+    let Value::Object(args) = input else {
+        return size_only(input);
+    };
+    args.iter()
+        .map(|(name, value)| match name.as_str() {
+            "path" | "replace_all" => (name.clone(), value.clone()),
+            _ => (name.clone(), size_only(value)),
+        })
+        .collect()
 }
 
 // a nicer summary for tools whose args we know. add an arm per tool, everything else (and args
@@ -300,6 +326,24 @@ fn summarize_known_args(name: &str, input: &Value) -> Option<String> {
             one_line(str_arg(input, "path")?, ARGS_MAX_CHARS),
             size(str_arg(input, "contents")?)
         )),
+        // like for write, the log only shows how much text was replaced by how much, not the text
+        tools::TOOL_EDIT => {
+            let path = str_arg(input, "path")?;
+            let old = str_arg(input, "old_string")?;
+            let new = str_arg(input, "new_string")?;
+            let replace_all = optional_arg(input, "replace_all", Value::as_bool)?;
+            Some(format!(
+                "{} ({} → {}{})",
+                one_line(path, ARGS_MAX_CHARS),
+                size(old),
+                size(new),
+                if replace_all == Some(true) {
+                    ", replace all"
+                } else {
+                    ""
+                }
+            ))
+        }
         // the pattern is quoted like in the tool's own messages, it often contains spaces. the
         // path is shown with the tool's default, the options only when they are set
         tools::TOOL_GREP => {
@@ -711,6 +755,62 @@ mod tests {
             ),
             (
                 tool_use(
+                    tools::TOOL_EDIT,
+                    json!({"path": "out/docs/a.md", "old_string": "old line\n",
+                           "new_string": "new line\nsecond line\n"}),
+                ),
+                "→ edit_file out/docs/a.md (1 line, 9 bytes → 2 lines, 21 bytes)".to_string(),
+            ),
+            (
+                tool_use(
+                    tools::TOOL_EDIT,
+                    json!({"path": "a.md", "old_string": "TODO", "new_string": "",
+                           "replace_all": true}),
+                ),
+                "→ edit_file a.md (1 line, 4 bytes → 0 lines, 0 bytes, replace all)".to_string(),
+            ),
+            // null and false mean not set, like in the tool
+            (
+                tool_use(
+                    tools::TOOL_EDIT,
+                    json!({"path": "a.md", "old_string": "a", "new_string": "b",
+                           "replace_all": null}),
+                ),
+                "→ edit_file a.md (1 line, 1 byte → 1 line, 1 byte)".to_string(),
+            ),
+            (
+                tool_use(
+                    tools::TOOL_EDIT,
+                    json!({"path": "a.md", "old_string": "a", "new_string": "b",
+                           "replace_all": false}),
+                ),
+                "→ edit_file a.md (1 line, 1 byte → 1 line, 1 byte)".to_string(),
+            ),
+            (
+                tool_use(
+                    tools::TOOL_EDIT,
+                    json!({"path": "a\n::error::b##[x]", "old_string": "a", "new_string": "b"}),
+                ),
+                "→ edit_file a\\n::error::b#\\#[x] (1 line, 1 byte → 1 line, 1 byte)".to_string(),
+            ),
+            (
+                tool_use(tools::TOOL_EDIT, json!({"path": "a.md", "old_string": "a"})),
+                r#"→ edit_file {"old_string":"(1 line, 1 byte)","path":"a.md"}"#.to_string(),
+            ),
+            (
+                tool_use(
+                    tools::TOOL_EDIT,
+                    json!({"path": "a.md", "old_string": "a", "new_string": "b",
+                           "replace_all": "yes"}),
+                ),
+                concat!(
+                    r#"→ edit_file {"new_string":"(1 line, 1 byte)","#,
+                    r#""old_string":"(1 line, 1 byte)","path":"a.md","replace_all":"yes"}"#
+                )
+                .to_string(),
+            ),
+            (
+                tool_use(
                     tools::TOOL_GREP,
                     json!({"pattern": "fn main", "path": "in/repo"}),
                 ),
@@ -805,6 +905,50 @@ mod tests {
         let line = format_tool_call(&call);
 
         assert!(!line.contains("do not log me"), "contents in: {line}");
+    }
+
+    #[test]
+    fn format_tool_call_does_not_print_edited_text() {
+        let call = tool_use(
+            tools::TOOL_EDIT,
+            json!({"path": "out/a.md", "old_string": "old secret", "new_string": "new secret"}),
+        );
+
+        let line = format_tool_call(&call);
+
+        assert!(!line.contains("secret"), "edited text in: {line}");
+    }
+
+    // malformed args fall back to json, which must not bring the text back
+    #[test]
+    fn format_tool_call_does_not_print_file_text_of_malformed_calls() {
+        let cases = [
+            (
+                tools::TOOL_EDIT,
+                json!({"path": "a.md", "old_string": "secret", "new_string": "secret",
+                       "replace_all": "true"}),
+            ),
+            (
+                tools::TOOL_EDIT,
+                json!({"path": "a.md", "old_str": "secret"}),
+            ),
+            (
+                tools::TOOL_EDIT,
+                json!({"path": "a.md", "edits": [{"old_string": "secret"}]}),
+            ),
+            (tools::TOOL_EDIT, json!("secret")),
+            (tools::TOOL_WRITE, json!({"path": 1, "contents": "secret"})),
+            (
+                tools::TOOL_WRITE,
+                json!({"path": "a.md", "content": "secret"}),
+            ),
+        ];
+        for (name, input) in cases {
+            let line = format_tool_call(&tool_use(name, input));
+
+            assert!(!line.contains("secret"), "file text in: {line}");
+            assert!(line.contains("1 line"), "no size in: {line}");
+        }
     }
 
     #[test]

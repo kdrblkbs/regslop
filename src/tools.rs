@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::fs::Permissions;
 use std::io::Read;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,10 +11,14 @@ use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
+use tempfile::NamedTempFile;
+
+use crate::util::Sandbox;
 
 pub(crate) const TOOL_LIST: &str = "list_files";
 pub(crate) const TOOL_READ: &str = "read_file";
 pub(crate) const TOOL_WRITE: &str = "write_file";
+pub(crate) const TOOL_EDIT: &str = "edit_file";
 pub(crate) const TOOL_GREP: &str = "grep";
 
 // the grep description and result notes mention these limits, keep them in sync.
@@ -23,6 +28,9 @@ const GREP_MAX_MATCHES: usize = 200;
 const GREP_MAX_LINE_BYTES: usize = 256;
 // bigger files are mostly generated code, bundles or data, which cost time and memory to search
 const GREP_MAX_FILE_BYTES: u64 = 1024 * 1024;
+// replace_all multiplies text: without a limit, a few small calls could grow a file until the
+// memory or the disk is full. far bigger than any document
+const EDIT_MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Tool {
     pub description: String,
@@ -30,7 +38,6 @@ pub(crate) struct Tool {
 }
 
 // TODO: we need more tools.
-// * something to create patches (aka small writes in files)
 // * generally improve read and list, refer to todos below
 pub(crate) fn get_all() -> Vec<(String, Tool)> {
     vec![
@@ -68,7 +75,7 @@ pub(crate) fn get_all() -> Vec<(String, Tool)> {
                 description:
                     "Write a text file, replacing the whole file if it already exists. The \
                     path is relative to your working directory and the parent directory must \
-                    exist. Write your results only below out/. Files inside .git directories \
+                    exist. Only files below out/ can be written. Files inside .git directories \
                     can't be written."
                         .to_string(),
                 schema: json!({
@@ -78,6 +85,31 @@ pub(crate) fn get_all() -> Vec<(String, Tool)> {
                         "contents": {"type": "string", "description": "The complete file content to write"}
                     },
                     "required": ["path", "contents"]
+                }),
+            },
+        ),
+        (
+            TOOL_EDIT.to_string(),
+            Tool {
+                description:
+                    "Edit an existing text file by replacing old_string with new_string. Read \
+                    the file first: old_string must match the file exactly, including \
+                    whitespace, indentation and line breaks, and must occur exactly once unless \
+                    replace_all is true, so include enough surrounding text to make it unique. \
+                    Prefer this over write_file for changes to existing files, use write_file to \
+                    create a file or to rewrite one entirely. The path is relative to your \
+                    working directory. Only files below out/ can be edited. Files inside .git \
+                    directories and symlinks can't be edited."
+                        .to_string(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path, e.g. 'out/<repo>/docs/summary.md'"},
+                        "old_string": {"type": "string", "description": "The exact text to replace, copied from the file"},
+                        "new_string": {"type": "string", "description": "The text to replace it with, empty to delete old_string"},
+                        "replace_all": {"type": "boolean", "description": "Replace every occurrence of old_string instead of exactly one. Defaults to false"}
+                    },
+                    "required": ["path", "old_string", "new_string"]
                 }),
             },
         ),
@@ -123,6 +155,16 @@ struct WriteArgs {
     contents: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    path: String,
+    old_string: String,
+    new_string: String,
+    // an Option, so an explicit null from the model counts as not set
+    replace_all: Option<bool>,
+}
+
 // the optional fields are Options, so an explicit null from the model counts as not set
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,44 +202,62 @@ fn resolve_in_sandbox(sandbox_root: &Path, path: &Path) -> anyhow::Result<PathBu
     Ok(resolved)
 }
 
+// for tools that change files: only files below out/ are allowed, the source repos in in/ are
+// evidence and must stay as they were cloned.
+// resolves only the parent dir: the file may not exist yet, and a symlink as the last component
+// must not be followed, write_file and edit_file open it with O_NOFOLLOW. `action` names the tool
+// in the error, e.g. "cannot write 'x': ..."
+fn resolve_writable_file(sandbox: &Sandbox, path: &str, action: &str) -> anyhow::Result<PathBuf> {
+    let path_from_args = Path::new(path);
+    let ends_like_a_dir = path.ends_with('/') || path.ends_with("/.");
+    let (Some(parent), Some(file_name)) = (
+        path_from_args.parent(),
+        path_from_args.file_name().filter(|_| !ends_like_a_dir),
+    ) else {
+        anyhow::bail!("invalid path '{path}': expected a path to a file, e.g. 'docs/summary.md'");
+    };
+    let denied = |e| anyhow::anyhow!("cannot {action} '{path}': {e}");
+    let target = resolve_in_sandbox(&sandbox.root, parent)
+        .map_err(denied)?
+        .join(file_name);
+    ensure_not_in_git_dir(&sandbox.root, &target, path_from_args).map_err(denied)?;
+    // the parent is resolved, so neither .. nor a symlinked dir in out/ leads back into in/
+    if !target.starts_with(&sandbox.out_dir) {
+        anyhow::bail!(
+            "cannot {action} '{path}': access denied, only files below out/ can be changed"
+        );
+    }
+    Ok(target)
+}
+
 // TODO: errors are passed to the model as tool results, make them actionable. e.g. ELOOP when
 // writing through a symlink shows up as "Too many levels of symbolic links", and a missing path
 // fails in resolve_in_sandbox (canonicalize) without naming the path.
-pub(crate) fn run(sandbox_root: &Path, name: &str, args: Value) -> anyhow::Result<String> {
+pub(crate) fn run(sandbox: &Sandbox, name: &str, args: Value) -> anyhow::Result<String> {
     match name {
         TOOL_LIST => {
             let args: PathArgs = serde_json::from_value(args)?;
-            let path = resolve_in_sandbox(sandbox_root, Path::new(&args.path))?;
+            let path = resolve_in_sandbox(&sandbox.root, Path::new(&args.path))?;
             list_recursive(&path)
         }
         TOOL_READ => {
             let args: PathArgs = serde_json::from_value(args)?;
-            let path = resolve_in_sandbox(sandbox_root, Path::new(&args.path))?;
+            let path = resolve_in_sandbox(&sandbox.root, Path::new(&args.path))?;
             read_file(&path)
         }
         TOOL_WRITE => {
             let args: WriteArgs = serde_json::from_value(args)?;
-            let path_from_args = Path::new(&args.path);
-            let ends_like_a_dir = args.path.ends_with('/') || args.path.ends_with("/.");
-            let (Some(parent), Some(file_name)) = (
-                path_from_args.parent(),
-                path_from_args.file_name().filter(|_| !ends_like_a_dir),
-            ) else {
-                anyhow::bail!(
-                    "invalid path '{}': expected a path to a file, e.g. 'docs/summary.md'",
-                    args.path
-                );
-            };
-            let cannot_write = |e| anyhow::anyhow!("cannot write '{}': {e}", args.path);
-            let target = resolve_in_sandbox(sandbox_root, parent)
-                .map_err(cannot_write)?
-                .join(file_name);
-            ensure_not_in_git_dir(sandbox_root, &target, path_from_args).map_err(cannot_write)?;
+            let target = resolve_writable_file(sandbox, &args.path, "write")?;
             write_file(&target, &args.contents)
+        }
+        TOOL_EDIT => {
+            let args: EditArgs = serde_json::from_value(args)?;
+            let target = resolve_writable_file(sandbox, &args.path, "edit")?;
+            edit_file(&target, &args)
         }
         TOOL_GREP => {
             let args: GrepArgs = serde_json::from_value(args)?;
-            grep(sandbox_root, &args)
+            grep(&sandbox.root, &args)
         }
         _ => anyhow::bail!("no tool for {name} with args {args}"),
     }
@@ -212,17 +272,186 @@ fn read_file(path: &Path) -> anyhow::Result<String> {
 }
 
 fn write_file(path: &Path, contents: &str) -> anyhow::Result<String> {
-    let with_path = |e| anyhow::anyhow!("cannot write '{}': {e}", path.display());
+    write_nofollow(path, contents)
+        .map_err(|e| anyhow::anyhow!("cannot write '{}': {e}", path.display()))?;
+    // TODO: include path and byte count so the model gets real confirmation
+    Ok("successfully wrote file".to_string())
+}
+
+// with O_NOFOLLOW, open fails with ELOOP if the last component is a symlink, so a symlink can't
+// redirect the write, not even a dangling one that O_CREAT would otherwise create outside of the
+// sandbox. the parent dir is canonical already, see resolve_writable_file
+fn write_nofollow(path: &Path, contents: &str) -> std::io::Result<()> {
     let mut file = File::options()
         .create(true)
         .write(true)
         .truncate(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(with_path)?;
-    file.write_all(contents.as_bytes()).map_err(with_path)?;
-    // TODO: include path and byte count so the model gets real confirmation
-    Ok("successfully wrote file".to_string())
+        .open(path)?;
+    file.write_all(contents.as_bytes())
+}
+
+// edit reads with O_NOFOLLOW too, so it refuses a symlink before computing anything, like
+// write_file does. it also opens the file for writing, although replace_file doesn't write to it:
+// that refuses a read-only file, which a rename would replace regardless
+fn read_for_edit(path: &Path) -> std::io::Result<(String, Permissions)> {
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok((contents, file.metadata()?.permissions()))
+}
+
+// writes a temp file and renames it, so a failed write (e.g. disk full) leaves the old contents
+// instead of a truncated file. for an edit that matters more than for write_file: the model only
+// sent a snippet and may not be able to restore the rest. the temp file has to be in the same dir,
+// a rename doesn't work across filesystems. it is removed on errors
+fn replace_file(path: &Path, contents: &str, permissions: Permissions) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut tmp = NamedTempFile::with_prefix_in(".regslop-edit-", dir)?;
+    // not tmp.write_all, its errors name the temp file, which means nothing to the model
+    tmp.as_file_mut().write_all(contents.as_bytes())?;
+    // temp files are created with mode 0600
+    tmp.as_file().set_permissions(permissions)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+// errors name the path the model passed in, not the resolved absolute one, so the model can retry
+// with the same path
+fn edit_file(target: &Path, args: &EditArgs) -> anyhow::Result<String> {
+    let path = &args.path;
+    if args.old_string.is_empty() {
+        anyhow::bail!(
+            "cannot edit '{path}': old_string is empty, use write_file to create a file or to \
+            rewrite it entirely"
+        );
+    }
+    if args.old_string == args.new_string {
+        anyhow::bail!(
+            "cannot edit '{path}': old_string and new_string are identical, the edit would \
+            change nothing"
+        );
+    }
+    let (contents, permissions) = read_for_edit(target)
+        .map_err(|e| anyhow::anyhow!("cannot edit '{path}': {}", explain_open_error(e)))?;
+    let (edited, summary) = apply_edit(&contents, args)?;
+    replace_file(target, &edited, permissions)
+        .map_err(|e| anyhow::anyhow!("cannot edit '{path}': {e}, the file is unchanged"))?;
+    Ok(summary)
+}
+
+// the raw io errors don't tell the model what to do instead
+fn explain_open_error(e: std::io::Error) -> String {
+    if e.raw_os_error() == Some(libc::ELOOP) {
+        return "it is a symlink, edit the file it points to instead".to_string();
+    }
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return format!("{e}, use write_file to create a new file");
+    }
+    e.to_string()
+}
+
+// computes the complete new contents in memory, so a rejected edit never touches the file.
+// returns the new contents and the confirmation for the model
+fn apply_edit(contents: &str, args: &EditArgs) -> anyhow::Result<(String, String)> {
+    let EditArgs {
+        path,
+        old_string: old,
+        new_string: new,
+        replace_all,
+    } = args;
+    let matches: Vec<usize> = contents
+        .match_indices(old.as_str())
+        .map(|(index, _)| index)
+        .collect();
+    let Some(&first) = matches.first() else {
+        anyhow::bail!("{}", not_found_message(contents, args));
+    };
+    let count = matches.len();
+    let overlapping = matches
+        .iter()
+        .any(|&index| has_overlapping_match(contents, old, index));
+    if !replace_all.unwrap_or(false) {
+        if count > 1 {
+            anyhow::bail!(
+                "cannot edit '{path}': old_string occurs {count} times, include more surrounding \
+                text to make it unique, or set replace_all to replace every occurrence"
+            );
+        }
+        // replace_all is no way out here, it would skip the overlapping occurrence
+        if overlapping {
+            anyhow::bail!(
+                "cannot edit '{path}': old_string occurs more than once, the occurrences overlap, \
+                include more surrounding text to make it unique"
+            );
+        }
+    }
+
+    // checked before the new contents are built, they could be too big for the memory. a file that
+    // is too big already can still be made smaller
+    let edited_len =
+        (contents.len() - count * old.len()).saturating_add(count.saturating_mul(new.len()));
+    if edited_len > EDIT_MAX_FILE_BYTES && edited_len > contents.len() {
+        anyhow::bail!(
+            "cannot edit '{path}': the edited file would have {edited_len} bytes, the limit is \
+            {EDIT_MAX_FILE_BYTES} bytes"
+        );
+    }
+
+    let mut summary = if count == 1 {
+        let lines = replaced_lines(&contents[..first], new);
+        format!("successfully edited '{path}': replaced 1 occurrence at {lines}")
+    } else {
+        format!("successfully edited '{path}': replaced {count} occurrences")
+    };
+    if overlapping {
+        summary.push_str(
+            ", other occurrences overlapped with these and were not replaced, read the file to \
+            check the result",
+        );
+    }
+    Ok((contents.replace(old.as_str(), new), summary))
+}
+
+// match_indices and replace continue after the end of a match, so they miss an occurrence that
+// starts inside of it: "|  |" occurs twice in the table row "|  |  |", but is found once.
+// only searches as far as such an occurrence can reach, so checking every match stays fast
+fn has_overlapping_match(contents: &str, old: &str, index: usize) -> bool {
+    let first_char_len = old.chars().next().map_or(0, char::len_utf8);
+    let end = contents.floor_char_boundary(index + 2 * old.len() - 1);
+    contents[index + first_char_len..end].contains(old)
+}
+
+// matching is exact and line endings are not normalised, but an old_string with bare \n line
+// breaks doesn't match lines ending in \r\n, an easy mistake to make, so point it out
+fn not_found_message(contents: &str, args: &EditArgs) -> String {
+    let mut message = format!(
+        "cannot edit '{}': old_string not found, read the file again and copy the text exactly, \
+        including whitespace and indentation",
+        args.path
+    );
+    let old = &args.old_string;
+    if contents.contains("\r\n") && old.contains('\n') && !old.contains("\r\n") {
+        message
+            .push_str(", the file uses CRLF (\\r\\n) line endings, old_string has to use them too");
+    }
+    message
+}
+
+// the 1-based lines the new text occupies in the edited file, so the model can check the result.
+// a trailing line break doesn't start another line of the new text
+fn replaced_lines(before: &str, new: &str) -> String {
+    let start = before.matches('\n').count() + 1;
+    let end = start + new.strip_suffix('\n').unwrap_or(new).matches('\n').count();
+    if start == end {
+        format!("line {start}")
+    } else {
+        format!("lines {start}-{end}")
+    }
 }
 
 // TODO: add depth for recursive
@@ -567,20 +796,41 @@ mod tests {
         // canonical, like the root the harness passes in. the temp dir itself may be below a
         // symlink (e.g. /var -> /private/var on macOS)
         root: PathBuf,
+        // where write and edit are allowed
+        out_dir: PathBuf,
     }
 
     impl TestDirs {
+        // the whole root is writable, most tests don't care about in/ and out/
         fn new() -> Self {
             let dir = tempfile::tempdir().expect("to create a temp dir");
             fs::create_dir(dir.path().join("root")).expect("to create root");
             fs::create_dir(dir.path().join("outside")).expect("to create outside");
             fs::write(dir.path().join("outside/secret"), "secret").expect("to create the secret");
             let root = fs::canonicalize(dir.path().join("root")).expect("to canonicalize root");
-            Self { dir, root }
+            Self {
+                dir,
+                out_dir: root.clone(),
+                root,
+            }
+        }
+
+        // like in a real run, only <root>/out is writable
+        fn with_in_and_out() -> Self {
+            let mut tmp = Self::new();
+            tmp.out_dir = tmp.join("out");
+            fs::create_dir(tmp.join("in")).expect("to create in");
+            fs::create_dir(&tmp.out_dir).expect("to create out");
+            tmp
         }
 
         fn run(&self, name: &str, args: Value) -> anyhow::Result<String> {
-            run(&self.root, name, args)
+            let sandbox = Sandbox {
+                root: self.root.clone(),
+                in_dir: self.join("in"),
+                out_dir: self.out_dir.clone(),
+            };
+            run(&sandbox, name, args)
         }
 
         fn list(&self, path: &str) -> anyhow::Result<String> {
@@ -593,6 +843,20 @@ mod tests {
 
         fn write(&self, path: &str, contents: &str) -> anyhow::Result<String> {
             self.run(TOOL_WRITE, json!({"path": path, "contents": contents}))
+        }
+
+        fn edit(&self, path: &str, old: &str, new: &str) -> anyhow::Result<String> {
+            self.run(
+                TOOL_EDIT,
+                json!({"path": path, "old_string": old, "new_string": new}),
+            )
+        }
+
+        fn edit_all(&self, path: &str, old: &str, new: &str) -> anyhow::Result<String> {
+            self.run(
+                TOOL_EDIT,
+                json!({"path": path, "old_string": old, "new_string": new, "replace_all": true}),
+            )
         }
 
         fn grep(&self, args: Value) -> anyhow::Result<String> {
@@ -669,7 +933,10 @@ mod tests {
         let tools = get_all();
 
         let names: Vec<&str> = tools.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, [TOOL_LIST, TOOL_READ, TOOL_WRITE, TOOL_GREP]);
+        assert_eq!(
+            names,
+            [TOOL_LIST, TOOL_READ, TOOL_WRITE, TOOL_EDIT, TOOL_GREP]
+        );
         for (name, tool) in &tools {
             assert!(!tool.description.is_empty(), "{name} has no description");
             assert_eq!(tool.schema["type"], "object", "{name}");
@@ -702,7 +969,7 @@ mod tests {
                 })
                 .collect();
 
-            // the path "x" doesn't exist for list and read, only argument errors matter here
+            // the path "x" doesn't exist for list, read and edit, only argument errors matter here
             if let Err(err) = tmp.run(&name, Value::Object(args)) {
                 let err = err.to_string();
                 for unexpected in ["missing field", "unknown field", "no tool for"] {
@@ -742,6 +1009,21 @@ mod tests {
                 TOOL_WRITE,
                 json!({"path": "a", "content": "overwritten"}),
                 "unknown field `content`",
+            ),
+            (
+                TOOL_EDIT,
+                json!({"path": "a", "old_string": "original"}),
+                "missing field `new_string`",
+            ),
+            (
+                TOOL_EDIT,
+                json!({"path": "a", "old_string": "original", "new_string": "edited", "replace_all": "yes"}),
+                "invalid type",
+            ),
+            (
+                TOOL_EDIT,
+                json!({"path": "a", "old_str": "original", "new_string": "edited"}),
+                "unknown field `old_str`",
             ),
             (TOOL_GREP, json!({"path": "a"}), "missing field `pattern`"),
             (
@@ -1051,6 +1333,550 @@ mod tests {
         );
 
         assert!(!tmp.outside("new").exists());
+    }
+
+    // edit
+
+    #[test]
+    fn edit_ok_replaces_the_only_occurrence() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "# Title\n\n  indented text\nlast line\n");
+
+        let result = tmp
+            .edit(
+                "notes.md",
+                "  indented text\n",
+                "  new text\n  second line\n",
+            )
+            .expect("edit to succeed");
+
+        assert_eq!(
+            result,
+            "successfully edited 'notes.md': replaced 1 occurrence at lines 3-4"
+        );
+        assert_eq!(
+            tmp.contents("notes.md"),
+            "# Title\n\n  new text\n  second line\nlast line\n"
+        );
+    }
+
+    #[test]
+    fn edit_ok_reports_the_lines_of_the_new_text() {
+        let cases = [
+            ("a\nb\nc", "b", "B", "line 2"),
+            ("a\nb\nc", "a", "A1\nA2", "lines 1-2"),
+            ("a\nb\nc", "c", "C1\nC2\n", "lines 3-4"),
+            ("a\nb\nc", "b\n", "", "line 2"),
+            ("a\r\nb\r\nc", "b\r\n", "B1\r\nB2\r\n", "lines 2-3"),
+        ];
+        for (contents, old, new, expected) in cases {
+            let tmp = TestDirs::new();
+            tmp.create("f", contents);
+
+            let call = format!("replacing {old:?} with {new:?} in {contents:?}");
+            let result = tmp
+                .edit("f", old, new)
+                .unwrap_or_else(|e| panic!("{call} to succeed: {e}"));
+
+            assert!(
+                result.ends_with(&format!("at {expected}")),
+                "expected '{expected}' in the result of {call}, got: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_ok_deletes_with_empty_new_string() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "keep\ndelete me\nkeep\n");
+
+        tmp.edit("notes.md", "delete me\n", "")
+            .expect("edit to succeed");
+
+        assert_eq!(tmp.contents("notes.md"), "keep\nkeep\n");
+    }
+
+    #[test]
+    fn edit_ok_replace_all_replaces_every_occurrence() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "TODO one, TODO two, TODO three");
+
+        let result = tmp
+            .edit_all("notes.md", "TODO", "DONE")
+            .expect("edit to succeed");
+
+        assert_eq!(
+            result,
+            "successfully edited 'notes.md': replaced 3 occurrences"
+        );
+        assert_eq!(tmp.contents("notes.md"), "DONE one, DONE two, DONE three");
+    }
+
+    #[test]
+    fn edit_ok_replace_all_with_the_only_occurrence() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "a\nTODO\n");
+
+        let result = tmp
+            .edit_all("notes.md", "TODO", "DONE")
+            .expect("edit to succeed");
+
+        assert_eq!(
+            result,
+            "successfully edited 'notes.md': replaced 1 occurrence at line 2"
+        );
+        assert_eq!(tmp.contents("notes.md"), "a\nDONE\n");
+    }
+
+    #[test]
+    fn edit_treats_replace_all_false_and_null_as_not_set() {
+        for replace_all in [json!(false), Value::Null] {
+            let tmp = TestDirs::new();
+            tmp.create("notes.md", "original, TODO, TODO");
+            let edit = |old: &str| {
+                tmp.run(
+                    TOOL_EDIT,
+                    json!({"path": "notes.md", "old_string": old, "new_string": "edited", "replace_all": replace_all}),
+                )
+            };
+            let call = format!("replace_all {replace_all}");
+
+            edit("original").unwrap_or_else(|e| panic!("edit with {call} to succeed: {e}"));
+            assert_err_contains(edit("TODO"), "old_string occurs 2 times", &call);
+
+            assert_eq!(tmp.contents("notes.md"), "edited, TODO, TODO", "{call}");
+        }
+    }
+
+    #[test]
+    fn edit_ok_with_relative_and_absolute_paths_inside_root() {
+        let tmp = TestDirs::new();
+        let absolute = tmp.join("docs/c.md");
+        for path in ["docs/a.md", "./docs/b.md", path_str(&absolute)] {
+            tmp.create(tmp.join(path), "original");
+
+            tmp.edit(path, "original", "edited")
+                .unwrap_or_else(|e| panic!("editing '{path}' to succeed: {e}"));
+
+            assert_eq!(
+                fs::read_to_string(tmp.join(path)).expect("to read the file"),
+                "edited",
+                "{path}"
+            );
+        }
+    }
+
+    // nothing is normalised, CRLF line endings stay CRLF
+    #[test]
+    fn edit_ok_keeps_crlf_line_endings() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "a\r\nb\r\nc\r\n");
+
+        tmp.edit("notes.md", "a\r\nb\r\n", "a\r\nB\r\n")
+            .expect("edit to succeed");
+
+        assert_eq!(tmp.contents("notes.md"), "a\r\nB\r\nc\r\n");
+    }
+
+    #[test]
+    fn edit_err_when_old_string_is_not_found() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "  indented text\n");
+
+        // whitespace and case are part of the match
+        for old in [
+            "indented  text",
+            "\tindented text",
+            "Indented text",
+            "missing",
+        ] {
+            let call = format!("replacing {old:?}");
+            assert_err_contains(
+                tmp.edit("notes.md", old, "edited"),
+                "cannot edit 'notes.md': old_string not found, read the file again",
+                &call,
+            );
+        }
+        assert_eq!(tmp.contents("notes.md"), "  indented text\n");
+    }
+
+    #[test]
+    fn edit_err_with_crlf_hint_when_old_string_uses_lf_only() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "a\r\nb\r\n");
+
+        assert_err_contains(
+            tmp.edit("notes.md", "a\nb", "edited"),
+            "CRLF",
+            "replacing a multi-line old_string",
+        );
+        let err = tmp
+            .edit("notes.md", "missing", "edited")
+            .expect_err("replacing a single-line old_string to fail");
+        assert!(
+            !err.to_string().contains("CRLF"),
+            "a single-line old_string got the CRLF hint: {err}"
+        );
+        assert_eq!(tmp.contents("notes.md"), "a\r\nb\r\n");
+    }
+
+    #[test]
+    fn edit_err_when_old_string_occurs_more_than_once() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "TODO one, TODO two, TODO three");
+
+        assert_err_contains(
+            tmp.edit("notes.md", "TODO", "DONE"),
+            "old_string occurs 3 times",
+            "replacing TODO",
+        );
+
+        assert_eq!(tmp.contents("notes.md"), "TODO one, TODO two, TODO three");
+    }
+
+    #[test]
+    fn edit_err_when_occurrences_overlap() {
+        let cases = [
+            ("| a |  |  |\n", "|  |"),
+            ("a\n\n\nb", "\n\n"),
+            ("end\nend\nend\n", "end\nend\n"),
+            // the second occurrence starts in the middle of the first one, after a multi-byte char
+            ("xäöäöäy", "äöä"),
+        ];
+        for (contents, old) in cases {
+            let tmp = TestDirs::new();
+            tmp.create("f", contents);
+
+            let call = format!("replacing {old:?} in {contents:?}");
+            assert_err_contains(tmp.edit("f", old, "edited"), "overlap", &call);
+
+            assert_eq!(tmp.contents("f"), contents, "{call}");
+        }
+    }
+
+    // the text next to a match looks like the start or end of another one, but isn't
+    #[test]
+    fn edit_ok_when_occurrences_only_almost_overlap() {
+        let cases = [
+            ("| a |  | b |", "|  |", "| a edited b |"),
+            ("aba ba", "aba", "edited ba"),
+            ("äöäö€", "äöäö", "edited€"),
+            ("€", "€", "edited"),
+        ];
+        for (contents, old, expected) in cases {
+            let tmp = TestDirs::new();
+            tmp.create("f", contents);
+
+            tmp.edit("f", old, "edited")
+                .unwrap_or_else(|e| panic!("replacing {old:?} in {contents:?} to succeed: {e}"));
+
+            assert_eq!(tmp.contents("f"), expected);
+        }
+    }
+
+    #[test]
+    fn edit_ok_replace_all_reports_overlapping_occurrences() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "|  |  |  |");
+
+        let result = tmp
+            .edit_all("notes.md", "|  |", "| x |")
+            .expect("edit to succeed");
+
+        assert!(
+            result.contains("replaced 2 occurrences, other occurrences overlapped"),
+            "unexpected result: {result}"
+        );
+        assert_eq!(tmp.contents("notes.md"), "| x |  | x |");
+    }
+
+    #[test]
+    fn edit_err_when_the_edited_file_would_be_too_big() {
+        let tmp = TestDirs::new();
+        let original = "a".repeat(5000);
+        tmp.create("notes.md", &original);
+
+        assert_err_contains(
+            tmp.edit_all("notes.md", "a", &original),
+            "would have 25000000 bytes",
+            "replacing every a",
+        );
+
+        assert_eq!(tmp.contents("notes.md"), original);
+    }
+
+    #[test]
+    fn edit_ok_up_to_the_size_limit() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "a");
+        let max = "b".repeat(EDIT_MAX_FILE_BYTES);
+
+        tmp.edit("notes.md", "a", &max)
+            .expect("an edit up to the limit to succeed");
+        assert_err_contains(
+            tmp.edit("notes.md", &max, &format!("{max}b")),
+            "the limit is",
+            "an edit beyond the limit",
+        );
+
+        assert_eq!(tmp.contents("notes.md").len(), EDIT_MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn edit_ok_shrinks_a_file_above_the_size_limit() {
+        let tmp = TestDirs::new();
+        let filler = "b".repeat(EDIT_MAX_FILE_BYTES);
+        tmp.create("notes.md", &format!("delete me{filler}"));
+
+        tmp.edit("notes.md", "delete me", "!")
+            .expect("edit to succeed");
+
+        assert_eq!(tmp.contents("notes.md").len(), EDIT_MAX_FILE_BYTES + 1);
+    }
+
+    // a handle opened before the edit still sees the old file, so it was replaced as a whole and
+    // never truncated. that is what keeps the contents when a write fails
+    #[test]
+    fn edit_ok_replaces_the_file_atomically() {
+        let tmp = TestDirs::new();
+        tmp.create("docs/run.sh", "original");
+        let path = tmp.join("docs/run.sh");
+        fs::set_permissions(&path, Permissions::from_mode(0o754)).expect("to set the mode");
+        let mut before = File::open(&path).expect("to open the file");
+
+        tmp.edit("docs/run.sh", "original", "edited")
+            .expect("edit to succeed");
+
+        let mut old_contents = String::new();
+        before
+            .read_to_string(&mut old_contents)
+            .expect("to read the old file");
+        assert_eq!(old_contents, "original");
+        assert_eq!(tmp.contents("docs/run.sh"), "edited");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o754, "the mode changed");
+        assert_eq!(listed(&tmp, "docs"), ["docs/run.sh"], "temp file left over");
+    }
+
+    #[test]
+    fn edit_err_when_strings_are_invalid() {
+        let tmp = TestDirs::new();
+        tmp.create("notes.md", "original");
+
+        let cases = [
+            ("", "edited", "old_string is empty"),
+            ("", "", "old_string is empty"),
+            ("original", "original", "identical"),
+        ];
+        for (old, new, expected) in cases {
+            let call = format!("replacing {old:?} with {new:?}");
+            assert_err_contains(tmp.edit("notes.md", old, new), expected, &call);
+        }
+        assert_eq!(tmp.contents("notes.md"), "original");
+    }
+
+    #[test]
+    fn edit_err_when_file_is_missing() {
+        let tmp = TestDirs::new();
+
+        assert_err_contains(
+            tmp.edit("missing.md", "a", "b"),
+            "cannot edit 'missing.md'",
+            "missing.md",
+        );
+        assert_err_contains(
+            tmp.edit("missing.md", "a", "b"),
+            "use write_file",
+            "missing.md",
+        );
+        assert_err_contains(
+            tmp.edit("nope/missing.md", "a", "b"),
+            "cannot edit 'nope/missing.md'",
+            "nope/missing.md",
+        );
+
+        assert!(!tmp.join("missing.md").exists());
+        assert!(!tmp.join("nope").exists());
+    }
+
+    #[test]
+    fn edit_err_when_path_is_a_dir() {
+        let tmp = TestDirs::new();
+        fs::create_dir(tmp.join("sub")).expect("to create sub");
+
+        assert_err_contains(tmp.edit("sub", "a", "b"), "cannot edit 'sub'", "sub");
+
+        assert!(tmp.join("sub").is_dir());
+    }
+
+    #[test]
+    fn edit_err_when_file_is_not_utf8() {
+        let tmp = TestDirs::new();
+        fs::write(tmp.join("binary"), [0xff, 0xfe]).expect("to create the binary file");
+
+        assert_err_contains(
+            tmp.edit("binary", "a", "b"),
+            "cannot edit 'binary'",
+            "binary",
+        );
+
+        assert_eq!(
+            fs::read(tmp.join("binary")).expect("to read binary"),
+            [0xff, 0xfe]
+        );
+    }
+
+    #[test]
+    fn edit_err_when_path_has_no_file_name() {
+        let tmp = TestDirs::new();
+        fs::create_dir(tmp.join("sub")).expect("to create sub");
+
+        for path in ["", ".", "..", "/", "sub/..", "sub/", "sub/."] {
+            assert_err_contains(tmp.edit(path, "a", "b"), "invalid path", path);
+        }
+    }
+
+    #[test]
+    fn edit_err_when_path_is_outside_root() {
+        let tmp = TestDirs::new();
+        fs::create_dir(tmp.join("sub")).expect("to create sub");
+
+        let absolute = tmp.outside("secret");
+        for path in [
+            "../outside/secret",
+            "sub/../../outside/secret",
+            path_str(&absolute),
+        ] {
+            assert_err_contains(tmp.edit(path, "secret", "pwned"), "access denied", path);
+        }
+        assert_eq!(tmp.secret(), "secret");
+    }
+
+    #[test]
+    fn edit_err_through_symlink_to_file_outside_root() {
+        let tmp = TestDirs::new();
+        symlink(tmp.outside("secret"), tmp.join("link")).expect("to create the symlink");
+
+        assert_err_contains(tmp.edit("link", "secret", "pwned"), "symlink", "link");
+
+        assert_eq!(tmp.secret(), "secret");
+    }
+
+    #[test]
+    fn edit_err_through_dangling_symlink() {
+        let tmp = TestDirs::new();
+        symlink(tmp.outside("missing"), tmp.join("link")).expect("to create the symlink");
+
+        assert_err_contains(tmp.edit("link", "a", "b"), "symlink", "link");
+
+        assert!(!tmp.outside("missing").exists());
+    }
+
+    #[test]
+    fn edit_err_through_symlinked_parent_dir_outside_root() {
+        let tmp = TestDirs::new();
+        symlink(tmp.outside(""), tmp.join("linkdir")).expect("to create the symlink");
+
+        assert_err_contains(
+            tmp.edit("linkdir/secret", "secret", "pwned"),
+            "access denied",
+            "linkdir/secret",
+        );
+
+        assert_eq!(tmp.secret(), "secret");
+    }
+
+    // like write_file, edit refuses a symlink as the last component even if it points inside root,
+    // a symlink in out/ could otherwise be used to change a file in in/. a symlinked parent dir
+    // inside root is fine, it is resolved before the checks
+    #[test]
+    fn write_and_edit_err_through_symlink_inside_root() {
+        let tmp = TestDirs::new();
+        tmp.create("README.md", "original");
+        symlink("README.md", tmp.join("link.md")).expect("to create the symlink");
+
+        assert_err_contains(
+            tmp.write("link.md", "overwritten"),
+            "cannot write",
+            "write link.md",
+        );
+        assert_err_contains(
+            tmp.edit("link.md", "original", "edited"),
+            "cannot edit 'link.md': it is a symlink",
+            "edit link.md",
+        );
+
+        assert_eq!(tmp.contents("README.md"), "original");
+        assert!(
+            tmp.join("link.md").is_symlink(),
+            "link.md was replaced by a file"
+        );
+    }
+
+    #[test]
+    fn edit_ok_through_symlinked_parent_dir_inside_root() {
+        let tmp = TestDirs::new();
+        tmp.create("docs/README.md", "original");
+        symlink("docs", tmp.join("linkdir")).expect("to create the symlink");
+
+        tmp.edit("linkdir/README.md", "original", "edited")
+            .expect("edit to succeed");
+
+        assert_eq!(tmp.contents("docs/README.md"), "edited");
+    }
+
+    // in/ and out/
+
+    #[test]
+    fn write_and_edit_ok_below_out() {
+        let tmp = TestDirs::with_in_and_out();
+        fs::create_dir(tmp.join("out/repo")).expect("to create out/repo");
+
+        for path in ["out/a.md", "out/repo/a.md", "in/../out/repo/b.md"] {
+            tmp.write(path, "original")
+                .unwrap_or_else(|e| panic!("writing '{path}' to succeed: {e}"));
+            tmp.edit(path, "original", "edited")
+                .unwrap_or_else(|e| panic!("editing '{path}' to succeed: {e}"));
+            assert_eq!(tmp.contents(path), "edited", "{path}");
+        }
+    }
+
+    #[test]
+    fn write_and_edit_err_when_path_is_not_below_out() {
+        let tmp = TestDirs::with_in_and_out();
+        tmp.create("in/repo/a.md", "original");
+        tmp.create("a.md", "original");
+        // not below out/, although the name starts like it
+        tmp.create("outer/a.md", "original");
+        symlink("../in/repo", tmp.join("out/linkdir")).expect("to create the symlink");
+        let absolute = tmp.join("in/repo/a.md");
+
+        for path in [
+            "in/repo/a.md",
+            "out/../in/repo/a.md",
+            "out/linkdir/a.md",
+            "a.md",
+            "outer/a.md",
+            path_str(&absolute),
+        ] {
+            assert_err_contains(tmp.write(path, "pwned"), "only files below out/", path);
+            assert_err_contains(
+                tmp.edit(path, "original", "pwned"),
+                "only files below out/",
+                path,
+            );
+            assert_eq!(tmp.contents(path), "original", "{path}");
+        }
+        assert_err_contains(
+            tmp.write("in/repo/new.md", "pwned"),
+            "only files below out/",
+            "in/repo/new.md",
+        );
+        assert!(!tmp.join("in/repo/new.md").exists());
+        assert_eq!(
+            tmp.read("in/repo/a.md").expect("read to succeed"),
+            "original"
+        );
     }
 
     // list
@@ -1758,6 +2584,58 @@ mod tests {
         assert!(!tmp.join("repo/.git/new").exists());
     }
 
+    #[test]
+    fn edit_err_when_path_is_inside_git_dir() {
+        let tmp = TestDirs::new();
+        create_repo(&tmp);
+        tmp.create("repo/.GIT/config", "original");
+        symlink("repo/.git", tmp.join("innocent")).expect("to create the symlink");
+
+        for path in [
+            "repo/.git/config",
+            "repo/sub/../.git/config",
+            "repo/.GIT/config",
+            "innocent/config",
+        ] {
+            assert_err_contains(tmp.edit(path, "original", "edited"), ".git", path);
+        }
+        assert_eq!(tmp.contents("repo/.git/config"), "original");
+        assert_eq!(tmp.contents("repo/.GIT/config"), "original");
+    }
+
+    // the raw path has no .git component and the symlink isn't followed, so it's refused as a
+    // symlink rather than as .git
+    #[test]
+    fn edit_err_through_symlink_into_git_dir() {
+        let tmp = TestDirs::new();
+        create_repo(&tmp);
+        symlink("repo/.git/config", tmp.join("innocent.txt")).expect("to create the symlink");
+
+        assert_err_contains(
+            tmp.edit("innocent.txt", "original", "edited"),
+            "symlink",
+            "innocent.txt",
+        );
+
+        assert_eq!(tmp.contents("repo/.git/config"), "original");
+    }
+
+    #[test]
+    fn edit_err_when_file_name_is_git() {
+        let tmp = TestDirs::new();
+        create_repo(&tmp);
+        // a .git file can't be written, but it may exist in a cloned repo, e.g. in a submodule
+        tmp.create("repo/sub/.git", "gitdir: ../.git/modules/sub");
+
+        assert_err_contains(
+            tmp.edit("repo/sub/.git", "../.git/modules/sub", "/tmp/evil"),
+            ".git",
+            "repo/sub/.git",
+        );
+
+        assert_eq!(tmp.contents("repo/sub/.git"), "gitdir: ../.git/modules/sub");
+    }
+
     // a file named .git is read by git as a pointer to another git dir
     #[test]
     fn write_err_when_file_name_is_git() {
@@ -1782,7 +2660,7 @@ mod tests {
     }
 
     #[test]
-    fn read_and_write_ok_with_names_that_only_start_with_git() {
+    fn read_write_and_edit_ok_with_names_that_only_start_with_git() {
         let tmp = TestDirs::new();
         create_repo(&tmp);
         fs::create_dir(tmp.join("repo/.github")).expect("to create repo/.github");
@@ -1794,10 +2672,12 @@ mod tests {
         ] {
             tmp.write(path, "hello")
                 .unwrap_or_else(|e| panic!("writing '{path}' to succeed: {e}"));
+            tmp.edit(path, "hello", "edited")
+                .unwrap_or_else(|e| panic!("editing '{path}' to succeed: {e}"));
             assert_eq!(
                 tmp.read(path)
                     .unwrap_or_else(|e| panic!("reading '{path}' to succeed: {e}")),
-                "hello"
+                "edited"
             );
         }
     }
@@ -1811,7 +2691,13 @@ mod tests {
         fs::write(root.join("README.md"), "hello").expect("to create the file");
         let root = fs::canonicalize(root).expect("to canonicalize root");
 
-        let result = run(&root, TOOL_READ, json!({"path": "README.md"}));
+        let sandbox = Sandbox {
+            in_dir: root.join("in"),
+            out_dir: root.join("out"),
+            root,
+        };
+
+        let result = run(&sandbox, TOOL_READ, json!({"path": "README.md"}));
 
         assert_eq!(result.expect("read to succeed"), "hello");
     }

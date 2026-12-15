@@ -10,6 +10,7 @@ use crate::converse;
 use crate::log;
 use crate::tools;
 use crate::transcript::Transcript;
+use crate::util::Sandbox;
 
 const PARSE_ERROR_BODY_MAX_CHARS: usize = 2000;
 
@@ -112,7 +113,7 @@ fn warn_if_reasoning_is_unknown(reasoning: &converse::Reasoning) {
 // prints the message block by block and runs each tool right after its call is printed, so every
 // call is followed by its result in the log
 fn run_tool_uses(
-    sandbox_root: &Path,
+    sandbox: &Sandbox,
     message: &converse::Message,
     stats: &mut log::RunStats,
 ) -> anyhow::Result<Vec<converse::ContentBlock>> {
@@ -120,7 +121,7 @@ fn run_tool_uses(
     for content in &message.content {
         print_content_block(content);
         if let converse::ContentBlock::ToolUse(tool_use) = content {
-            let result = run_tool_use(sandbox_root, tool_use);
+            let result = run_tool_use(sandbox, tool_use);
             stats.record_tool_result(&tool_use.name, result.status);
             println!("{}", log::format_tool_result(&result));
             tool_results.push(converse::ContentBlock::ToolResult(result));
@@ -135,8 +136,8 @@ fn run_tool_uses(
     Ok(tool_results)
 }
 
-fn run_tool_use(sandbox_root: &Path, tool_use: &converse::ToolUse) -> converse::ToolResult {
-    let (text, status) = match tools::run(sandbox_root, &tool_use.name, tool_use.input.clone()) {
+fn run_tool_use(sandbox: &Sandbox, tool_use: &converse::ToolUse) -> converse::ToolResult {
+    let (text, status) = match tools::run(sandbox, &tool_use.name, tool_use.input.clone()) {
         Ok(output) => (output, converse::ToolStatus::Success),
         Err(e) => (format!("{e:#}"), converse::ToolStatus::Error),
     };
@@ -195,20 +196,20 @@ fn write_transcript(transcript: &Transcript, request: &converse::Request) {
 }
 
 pub(crate) fn run(
-    sandbox_root: &Path,
+    sandbox: &Sandbox,
     transcript_path: &Path,
     bedrock_config: &BedrockConfig,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let mut stats = log::RunStats::default();
-    let result = run_loop(sandbox_root, transcript_path, bedrock_config, &mut stats);
+    let result = run_loop(sandbox, transcript_path, bedrock_config, &mut stats);
     // also after an error, the summary tells how far the run got and what it cost
     println!("\n{}", log::format_summary(&stats, started.elapsed()));
     result
 }
 
 fn run_loop(
-    sandbox_root: &Path,
+    sandbox: &Sandbox,
     transcript_path: &Path,
     bedrock_config: &BedrockConfig,
     stats: &mut log::RunStats,
@@ -269,9 +270,7 @@ fn run_loop(
                 print_message(&message_from_response);
                 return Ok(());
             }
-            converse::StopReason::ToolUse => {
-                run_tool_uses(sandbox_root, &message_from_response, stats)?
-            }
+            converse::StopReason::ToolUse => run_tool_uses(sandbox, &message_from_response, stats)?,
             _ => {
                 print_message(&message_from_response);
                 anyhow::bail!(

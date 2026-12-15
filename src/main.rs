@@ -119,7 +119,7 @@ fn run() -> anyhow::Result<()> {
     let sandbox = util::prepare_sandbox(SANDBOX_ROOT, SANDBOX_IN, SANDBOX_OUT)?;
     clone_repos(&config.git, &sandbox)?;
 
-    harness::run(&sandbox.root, Path::new(TRANSCRIPT_PATH), &config.bedrock)
+    harness::run(&sandbox, Path::new(TRANSCRIPT_PATH), &config.bedrock)
 }
 
 #[cfg(test)]
