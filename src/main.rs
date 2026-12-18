@@ -15,6 +15,7 @@ mod converse;
 mod git;
 mod harness;
 mod log;
+mod publish;
 mod tools;
 mod transcript;
 mod util;
@@ -74,7 +75,8 @@ fn clone_repos(git_config: &git::GitConfig, sandbox: &util::Sandbox) -> anyhow::
         &sandbox.out_dir,
         &out_repo.repository_path,
         out_repo.source_branch.as_deref(),
-        None,
+        // explicit for the same reason, publish works in exactly this directory
+        Some(out_repo.local_name()),
     )
 }
 
@@ -119,7 +121,11 @@ fn run() -> anyhow::Result<()> {
     let sandbox = util::prepare_sandbox(SANDBOX_ROOT, SANDBOX_IN, SANDBOX_OUT)?;
     clone_repos(&config.git, &sandbox)?;
 
-    harness::run(&sandbox, Path::new(TRANSCRIPT_PATH), &config.bedrock)
+    // a failed run returns here, so unfinished results are never pushed
+    harness::run(&sandbox, Path::new(TRANSCRIPT_PATH), &config.bedrock)?;
+
+    let out_repo_dir = sandbox.out_dir.join(config.git.out_repo.local_name());
+    publish::run(&config.git, &out_repo_dir)
 }
 
 #[cfg(test)]

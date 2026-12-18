@@ -39,12 +39,42 @@ in_repos = [
 ]
 ```
 
+**Results and pull requests.** After a successful run, regslop commits everything the model changed in `out/<name>`, pushes it to a new branch `regslop/<UTC timestamp>` (e.g. `regslop/20261213-153012`) and opens a **draft** pull request (GitHub) or draft merge request (GitLab) into the branch the out repo was cloned from, i.e. its `source_branch` or the default branch. The link is printed at the end. Nothing is pushed when the run fails (e.g. the model doesn't finish within `max_iterations`), and nothing is committed when the model changed nothing. The commit is authored by `regslop` with the email `commit_email` (default `regslop@noreply.invalid`), independent of your git config, and unsigned.
+
+If `out_repo.status_report` is set and the run wrote that file, it becomes the description of the pull request (cut off at 65536 characters); otherwise the description is a short generic text. The report is model output, so it is shown verbatim as a code block: rendered as Markdown, it could mention people, reference issues or, on GitLab, run quick actions like `/ready` or `/assign` with the token's permissions. Set it to the status report path your task prompt asks for, relative to the out repo:
+
+```toml
+[git]
+open_pull_request = true # default; false leaves the changes uncommitted in the sandbox
+# commit_email = "regslop@noreply.invalid"
+
+[git.out_repo]
+repository_path = "example-org/inventory-regulatory"
+source_branch = "main"
+status_report = "documents/test-concept/REGULATORY_STATUS_REPORT.md"
+```
+
+For local runs where you just want to look at the results, set `open_pull_request = false` (or `REGSLOP_GIT__OPEN_PULL_REQUEST=false`). The token then only needs read access.
+
+**Token permissions.** The same `[git] token` is used for cloning, pushing and the API:
+
+- GitHub: a fine-grained personal access token (or GitHub App token) with access to all repositories in the config, with *Contents: Read and write* and *Pull requests: Read and write* on the out repo (read-only *Contents* is enough for the source repos). For a classic token, the `repo` scope. Note that GitHub only allows draft pull requests in public repositories and on paid plans for private ones; on GitHub Free, creating the pull request fails for private repositories.
+- GitLab: a personal, group or project access token with the `api` scope and at least the *Developer* role on the out repo (`read_repository` is enough for the source repos, but one token has to cover all of them, so in practice `api`).
+
+**What regslop refuses to push.** The model's output is untrusted: anything in the source repositories can try to steer it (prompt injection). Pushing a branch can start CI right away, e.g. GitHub Actions `push` workflows run from the pushed branch with the repository's secrets, before anyone looks at the pull request. So regslop refuses to commit and push, and stops with an error listing the offending paths, if the changes add, modify, delete or rename anything
+
+- named `.git`, `.gitmodules`, `.gitattributes`, `.github`, `.gitlab` or `.gitlab-ci.yml`, or after the configuration of a third-party CI service that builds pushed branches: `.circleci`, `.travis.yml`, `azure-pipelines.yml`, `.azure-pipelines`, `Jenkinsfile`, `.buildkite`, `.drone.yml`, `appveyor.yml` or `.appveyor.yml` (in any directory, case-insensitive), or
+- that is not a regular file, e.g. a symlink or a submodule.
+
+This is defense in depth, not a sandbox for CI. Running your pipeline on the pull request is fine, e.g. to check the generated PDFs, but it processes model-written content: build scripts, templates, filters, even raw LaTeX in Markdown can run code in the pipeline. Make sure pipelines for `regslop/` branches and their pull requests can't access secrets or internal networks, and protect your target branch.
+
 **Environment variables.** Every config value can also be set via an environment variable, which overrides the config file. The name is `REGSLOP_` followed by the TOML path in upper case, with `__` (two underscores) between table and key:
 
 ```sh
-REGSLOP_GIT__TOKEN="..."           # [git] token, required
-REGSLOP_BEDROCK__TOKEN="..."       # [bedrock] token, required
-REGSLOP_BEDROCK__MAX_ITERATIONS=64 # [bedrock] max_iterations
+REGSLOP_GIT__TOKEN="..."             # [git] token, required
+REGSLOP_BEDROCK__TOKEN="..."         # [bedrock] token, required
+REGSLOP_BEDROCK__MAX_ITERATIONS=64   # [bedrock] max_iterations
+REGSLOP_GIT__OPEN_PULL_REQUEST=false # [git] open_pull_request
 ```
 
 Every environment variable starting with `REGSLOP_` is read as config, so one that matches no config key (e.g. a typo like `REGSLOP_GIT_TOKEN` with a single underscore) stops regslop with an error. Don't use the `REGSLOP_` prefix for anything else.
@@ -69,7 +99,7 @@ docker run --rm \
 - `--user "$(id -u):$(id -g)"` runs the container as your user so it can write to that directory. The files it creates will be owned by you, not by root.
 - `--rm` deletes the container after it exits. Your files are safe because they live in the mounted directory.
 
-**Config only.** You can also mount just the config file, read-only. The sandbox then lives inside the container and is **deleted when the container exits**. The same goes for the transcript. This is only useful once regslop pushes its results by itself, which it doesn't do yet:
+**Config only.** You can also mount just the config file, read-only. The sandbox and the transcript then live inside the container and are **deleted when the container exits**, so the pushed branch and the pull request are all that's left of the run. Don't combine this with `open_pull_request = false`, the results would be lost:
 
 ```sh
 docker run --rm \

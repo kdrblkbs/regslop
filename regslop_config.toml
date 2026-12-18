@@ -10,7 +10,20 @@ in_repos = [
     { repository_path = "example-org/inventory-service", source_branch = "main" },
     { repository_path = "example-org/inventory-web", source_branch = "main" },
 ]
-out_repo = { repository_path = "example-org/inventory-regulatory", source_branch = "main" }
+# after a successful run, commit the changes of out_repo, push them to a new branch
+# regslop/<utc timestamp> and open a draft pull request (github) / merge request (gitlab) into the
+# branch out_repo was cloned from. the token then needs write access, see README.md. set to false
+# (or REGSLOP_GIT__OPEN_PULL_REQUEST=false) to only leave the changes in regslop_sandbox/out/
+open_pull_request = true
+# optional: author and committer email of the commit, the name is always "regslop"
+# commit_email = "regslop@noreply.invalid"
+
+[git.out_repo]
+repository_path = "example-org/inventory-regulatory"
+source_branch = "main"
+# optional: the status report the task prompt asks for, relative to the repository root. when the
+# run wrote it, it becomes the pull request description
+status_report = "documents/test-concept/REGULATORY_STATUS_REPORT.md"
 
 [bedrock]
 # required: set the token here or via the env var REGSLOP_BEDROCK__TOKEN

@@ -47,6 +47,16 @@ pub(crate) struct OutRepository {
     pub(crate) repository_path: String,
     pub(crate) source_branch: Option<String>,
     // TODO add target_branch
+    /// path of the status report the model writes, relative to the repository root. when the run
+    /// changed it, it becomes the pull request description
+    pub(crate) status_report: Option<String>,
+}
+
+impl OutRepository {
+    /// directory name below out/
+    pub(crate) fn local_name(&self) -> &str {
+        default_local_name(&self.repository_path)
+    }
 }
 
 #[derive(Deserialize)]
@@ -58,6 +68,22 @@ pub(crate) struct GitConfig {
     pub(crate) token: String,
     pub(crate) in_repos: Vec<InRepository>,
     pub(crate) out_repo: OutRepository,
+    /// commit the changes of a successful run, push them to a new branch and open a draft pull
+    /// request. disable it for local runs that should only leave the changes in the sandbox
+    #[serde(default = "default_open_pull_request")]
+    pub(crate) open_pull_request: bool,
+    /// author and committer email of the commit. the name is always "regslop"
+    #[serde(default = "default_commit_email")]
+    pub(crate) commit_email: String,
+}
+
+fn default_open_pull_request() -> bool {
+    true
+}
+
+fn default_commit_email() -> String {
+    // .invalid is reserved (rfc 2606), so the commits are never attributed to someone's account
+    "regslop@noreply.invalid".to_string()
 }
 
 impl GitConfig {
@@ -65,6 +91,22 @@ impl GitConfig {
     /// is wiped and before anything is cloned
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         validate_repository_path(&self.out_repo.repository_path)?;
+        if let Some(status_report) = &self.out_repo.status_report {
+            anyhow::ensure!(
+                status_report.split('/').all(is_valid_path_segment),
+                "invalid status_report {status_report:?}: expected a relative path like \
+                 docs/REPORT.md consisting of ascii letters, digits, '-', '_' and '.'"
+            );
+        }
+        if self.open_pull_request {
+            validate_commit_email(&self.commit_email)?;
+            // fails before anything is cloned or pushed, e.g. for a github path with subgroups
+            crate::publish::pull_request_api_url(
+                self.provider,
+                &self.base_url,
+                &self.out_repo.repository_path,
+            )?;
+        }
         // lowercase, so names that only differ in case also clash on case-insensitive filesystems
         let mut seen: Vec<(String, &str)> = Vec::new();
         for repo in &self.in_repos {
@@ -88,6 +130,17 @@ impl GitConfig {
         }
         Ok(())
     }
+}
+
+fn validate_commit_email(commit_email: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !commit_email.trim().is_empty()
+            && !commit_email
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>')),
+        "invalid commit_email {commit_email:?}: expected a plain address like bot@example.com"
+    );
+    Ok(())
 }
 
 /// the directory name git itself would pick for the clone url
@@ -129,7 +182,7 @@ fn auth_envs(
     ])
 }
 
-fn parse_base_url(base_url: &str) -> anyhow::Result<reqwest::Url> {
+pub(crate) fn parse_base_url(base_url: &str) -> anyhow::Result<reqwest::Url> {
     let mut base = base_url.to_string();
     if !base.ends_with('/') {
         base.push('/');
@@ -155,7 +208,7 @@ fn validate_repository_path(repository_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_repo_url(base_url: &str, repository_path: &str) -> anyhow::Result<String> {
+pub(crate) fn build_repo_url(base_url: &str, repository_path: &str) -> anyhow::Result<String> {
     validate_repository_path(repository_path)?;
     let base = parse_base_url(base_url)?;
     let repo_url = base.join(&format!("{repository_path}.git"))?;
@@ -183,7 +236,12 @@ fn build_clone_args(
     args
 }
 
-fn run_git(working_dir: &Path, args: &[String], envs: Vec<(&str, String)>) -> anyhow::Result<()> {
+/// runs git and returns its stdout
+fn run_git(
+    working_dir: &Path,
+    args: &[String],
+    envs: Vec<(&str, String)>,
+) -> anyhow::Result<Vec<u8>> {
     let output = Command::new("git")
         .current_dir(working_dir)
         .env("LC_ALL", "C")
@@ -210,7 +268,7 @@ fn run_git(working_dir: &Path, args: &[String], envs: Vec<(&str, String)>) -> an
         );
     }
 
-    Ok(())
+    Ok(output.stdout)
 }
 
 /// redirects are not followed (http.followRedirects=false) so the token is never sent to another
@@ -236,7 +294,229 @@ pub(crate) fn clone(
     let repo_url = build_repo_url(&config.base_url, repository_path)?;
     let auth_env = auth_envs(config.provider, &config.base_url, &config.token)?;
     let clone_args = build_clone_args(repo_url, source_branch, local_name);
-    run_git(working_dir.as_ref(), &clone_args, auth_env)
+    run_git(working_dir.as_ref(), &clone_args, auth_env)?;
+    Ok(())
+}
+
+/// the branch the clone is on, i.e. source_branch or the remote's default branch
+pub(crate) fn current_branch(repo_dir: &Path) -> anyhow::Result<String> {
+    let args = ["symbolic-ref", "--quiet", "--short", "HEAD"].map(String::from);
+    let stdout = run_git(repo_dir, &args, Vec::new())
+        .with_context(|| format!("reading the current branch of {}", repo_dir.display()))?;
+    let branch = String::from_utf8(stdout).context("branch name is not valid UTF-8")?;
+    Ok(branch.trim().to_string())
+}
+
+/// one entry of `git diff-index --raw`, i.e. one staged change. a rename shows up as a deletion
+/// and an addition, so both paths are checked
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedChange {
+    /// mode before the change, "000000" for an added file
+    pub(crate) old_mode: String,
+    /// mode after the change, "000000" for a deleted file
+    pub(crate) new_mode: String,
+    /// relative to the repository root, '/' separated
+    pub(crate) path: String,
+}
+
+impl StagedChange {
+    pub(crate) fn is_deletion(&self) -> bool {
+        self.new_mode == MODE_ABSENT
+    }
+}
+
+const MODE_ABSENT: &str = "000000";
+const MODE_REGULAR_FILE: &str = "100644";
+const MODE_EXECUTABLE_FILE: &str = "100755";
+
+/// parses `git diff-index --raw -z`: `:<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0`,
+/// with a second path for renames and copies
+fn parse_raw_diff(raw: &[u8]) -> anyhow::Result<Vec<StagedChange>> {
+    let mut changes = Vec::new();
+    // every field ends with \0, so the last split part is empty and not a field
+    let Some(raw) = raw.strip_suffix(b"\0") else {
+        anyhow::ensure!(raw.is_empty(), "git diff-index output doesn't end with \\0");
+        return Ok(changes);
+    };
+    let mut fields = raw.split(|b| *b == 0).map(String::from_utf8_lossy);
+    while let Some(header) = fields.next() {
+        let parts: Vec<&str> = header
+            .strip_prefix(':')
+            .with_context(|| format!("unexpected git diff-index output {header:?}"))?
+            .split(' ')
+            .collect();
+        let [old_mode, new_mode, _, _, status] = parts[..] else {
+            anyhow::bail!("unexpected git diff-index output {header:?}");
+        };
+        let path_count = if status.starts_with(['R', 'C']) { 2 } else { 1 };
+        for _ in 0..path_count {
+            let path = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .with_context(|| format!("no path after {header:?} in git diff-index output"))?;
+            changes.push(StagedChange {
+                old_mode: old_mode.to_string(),
+                new_mode: new_mode.to_string(),
+                path: path.into_owned(),
+            });
+        }
+    }
+    Ok(changes)
+}
+
+/// names that make git or the git host do more than store a file: ci pipelines (a pushed branch
+/// runs github actions `push` workflows with the repository's secrets, and so do third-party ci
+/// services connected to the repository), submodules, attributes (filters, diff drivers) and git
+/// internals. compared case-insensitively against every path component, because
+/// case-insensitive filesystems and hosts may treat `.GitHub` as `.github`
+const FORBIDDEN_PATH_COMPONENTS: &[&str] = &[
+    // git
+    ".git",
+    ".gitmodules",
+    ".gitattributes",
+    // the supported git hosts
+    ".github",
+    ".gitlab",
+    ".gitlab-ci.yml",
+    // third-party ci services that build pushed branches
+    ".circleci",
+    ".travis.yml",
+    "azure-pipelines.yml",
+    ".azure-pipelines",
+    "Jenkinsfile",
+    ".buildkite",
+    ".drone.yml",
+    "appveyor.yml",
+    ".appveyor.yml",
+];
+
+fn forbidden_reason(change: &StagedChange) -> Option<&'static str> {
+    let is_regular_or_absent =
+        |mode: &str| matches!(mode, MODE_ABSENT | MODE_REGULAR_FILE | MODE_EXECUTABLE_FILE);
+    if change.path.split('/').any(|component| {
+        FORBIDDEN_PATH_COMPONENTS
+            .iter()
+            .any(|forbidden| component.eq_ignore_ascii_case(forbidden))
+    }) {
+        Some("ci, git or git host configuration")
+    } else if !is_regular_or_absent(&change.old_mode) || !is_regular_or_absent(&change.new_mode) {
+        Some("not a regular file, e.g. a symlink or submodule")
+    } else {
+        None
+    }
+}
+
+/// the model's output is untrusted (prompt injection via the source repositories), and pushing a
+/// branch can already run ci with secrets before any human looks at the pull request. so refuse
+/// changes that could do more than change documentation
+fn ensure_changes_are_publishable(changes: &[StagedChange]) -> anyhow::Result<()> {
+    let offending: Vec<String> = changes
+        .iter()
+        .filter_map(|change| {
+            // debug format, so control characters in model-chosen names can't mess with the output
+            forbidden_reason(change).map(|reason| format!("{:?}: {reason}", change.path))
+        })
+        .collect();
+    anyhow::ensure!(
+        offending.is_empty(),
+        "refusing to commit and push, the changes touch paths regslop never publishes:\n  {}",
+        offending.join("\n  ")
+    );
+    Ok(())
+}
+
+fn build_switch_args(branch: &str) -> Vec<String> {
+    vec![
+        "switch".to_string(),
+        "--quiet".to_string(),
+        format!("--create={branch}"),
+    ]
+}
+
+fn build_commit_args(message: &str) -> Vec<String> {
+    vec![
+        "commit".to_string(),
+        // a configured commit.gpgsign would need the key of whoever runs regslop, or a prompt
+        "--no-gpg-sign".to_string(),
+        // a pre-commit or commit-msg hook can't block the bot's commit
+        "--no-verify".to_string(),
+        "--quiet".to_string(),
+        format!("--message={message}"),
+    ]
+}
+
+/// env beats user.name and user.email from any git config, so the identity doesn't depend on the
+/// machine regslop runs on, and a missing global identity doesn't make the commit fail
+fn commit_identity_envs(email: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("GIT_AUTHOR_NAME", COMMIT_NAME.to_string()),
+        ("GIT_AUTHOR_EMAIL", email.to_string()),
+        ("GIT_COMMITTER_NAME", COMMIT_NAME.to_string()),
+        ("GIT_COMMITTER_EMAIL", email.to_string()),
+    ]
+}
+
+const COMMIT_NAME: &str = "regslop";
+
+/// stages everything, checks it and commits it to the new branch `branch`. returns the committed
+/// changes, empty when there was nothing to commit (then no branch is created). `envs` are passed
+/// to every git call, the tests use them to keep the developer's git config out
+fn commit_all_to_new_branch_with_envs(
+    repo_dir: &Path,
+    branch: &str,
+    message: &str,
+    email: &str,
+    envs: &[(&'static str, String)],
+) -> anyhow::Result<Vec<StagedChange>> {
+    let add_args = ["add", "--all"].map(String::from);
+    run_git(repo_dir, &add_args, envs.to_vec())?;
+
+    // plumbing, so porcelain config like diff.renames doesn't change the output. without rename
+    // detection a rename is a deletion plus an addition, so both paths go through the check
+    let diff_args = ["diff-index", "--cached", "--no-renames", "-z", "HEAD"].map(String::from);
+    let raw = run_git(repo_dir, &diff_args, envs.to_vec())
+        .context("listing the staged changes, the out repo needs at least one commit")?;
+    let changes = parse_raw_diff(&raw)?;
+    if changes.is_empty() {
+        return Ok(changes);
+    }
+    ensure_changes_are_publishable(&changes)?;
+
+    run_git(repo_dir, &build_switch_args(branch), envs.to_vec())?;
+    let mut commit_envs = commit_identity_envs(email);
+    commit_envs.extend_from_slice(envs);
+    run_git(repo_dir, &build_commit_args(message), commit_envs)?;
+    Ok(changes)
+}
+
+/// see `commit_all_to_new_branch_with_envs`
+pub(crate) fn commit_all_to_new_branch(
+    repo_dir: &Path,
+    branch: &str,
+    message: &str,
+    email: &str,
+) -> anyhow::Result<Vec<StagedChange>> {
+    commit_all_to_new_branch_with_envs(repo_dir, branch, message, email, &[])
+}
+
+fn build_push_args(repo_url: String, branch: &str) -> Vec<String> {
+    vec![
+        "push".to_string(),
+        "--no-verify".to_string(),
+        "--".to_string(),
+        repo_url,
+        // no leading '+': never force, an existing branch of the same name makes the push fail
+        format!("refs/heads/{branch}:refs/heads/{branch}"),
+    ]
+}
+
+/// pushes `branch` to the out repo. to the url built from the config rather than to the remote
+/// `origin`, so the push target doesn't depend on anything stored in the clone
+pub(crate) fn push_branch(config: &GitConfig, repo_dir: &Path, branch: &str) -> anyhow::Result<()> {
+    let repo_url = build_repo_url(&config.base_url, &config.out_repo.repository_path)?;
+    let auth_env = auth_envs(config.provider, &config.base_url, &config.token)?;
+    run_git(repo_dir, &build_push_args(repo_url, branch), auth_env)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -735,7 +1015,10 @@ mod tests {
                 out_repo: OutRepository {
                     repository_path: path.to_string(),
                     source_branch: None,
+                    status_report: None,
                 },
+                open_pull_request: true,
+                commit_email: default_commit_email(),
             };
             let result = clone(&config, target.path(), path, None, None);
             assert!(result.is_err(), "{base_url} + {path} must be rejected");
@@ -878,5 +1161,507 @@ mod tests {
                 branch
             );
         }
+    }
+
+    fn change(old_mode: &str, new_mode: &str, path: &str) -> StagedChange {
+        StagedChange {
+            old_mode: old_mode.to_string(),
+            new_mode: new_mode.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn git_config_deserialize_ok_publish_defaults_and_overrides() {
+        let base = "provider = \"github\"\nbase_url = \"https://github.com\"\nin_repos = []\n";
+        let config: GitConfig = from_toml(&format!(
+            "{base}out_repo = {{ repository_path = \"org/docs\" }}"
+        ))
+        .expect("config to deserialize");
+        assert!(
+            config.open_pull_request,
+            "open_pull_request defaults to true"
+        );
+        assert_eq!(config.commit_email, "regslop@noreply.invalid");
+        assert_eq!(config.out_repo.status_report, None);
+
+        let config: GitConfig = from_toml(&format!(
+            "{base}open_pull_request = false\ncommit_email = \"bot@example.com\"\n\
+             out_repo = {{ repository_path = \"org/docs\", status_report = \"docs/REPORT.md\" }}"
+        ))
+        .expect("config to deserialize");
+        assert!(!config.open_pull_request);
+        assert_eq!(config.commit_email, "bot@example.com");
+        assert_eq!(
+            config.out_repo.status_report.as_deref(),
+            Some("docs/REPORT.md")
+        );
+    }
+
+    #[test]
+    fn git_config_validate_err_when_publish_config_is_invalid() {
+        for (case, change_config) in [
+            (
+                "status_report escaping the repository",
+                (|c: &mut GitConfig| c.out_repo.status_report = Some("../secret".to_string()))
+                    as fn(&mut GitConfig),
+            ),
+            ("absolute status_report", |c| {
+                c.out_repo.status_report = Some("/etc/passwd".to_string())
+            }),
+            ("empty status_report", |c| {
+                c.out_repo.status_report = Some(String::new())
+            }),
+            ("empty commit_email", |c| c.commit_email = " ".to_string()),
+            ("commit_email with brackets", |c| {
+                c.commit_email = "a <b@c>".to_string()
+            }),
+            ("commit_email with newline", |c| {
+                c.commit_email = "a@b\nc".to_string()
+            }),
+            ("github path with subgroups", |c| {
+                c.provider = Provider::Github;
+                c.out_repo.repository_path = "org/sub/docs".to_string();
+            }),
+        ] {
+            let mut config = config_with_in_repos("[]").expect("config to deserialize");
+            change_config(&mut config);
+            assert!(config.validate().is_err(), "{case} must be rejected");
+        }
+    }
+
+    #[test]
+    fn git_config_validate_ok_publish_config() {
+        for (case, change_config) in [
+            (
+                "status_report in a subdirectory",
+                (|c: &mut GitConfig| {
+                    c.out_repo.status_report = Some("documents/x/REPORT_1.md".to_string())
+                }) as fn(&mut GitConfig),
+            ),
+            ("github path with subgroups without pull request", |c| {
+                c.provider = Provider::Github;
+                c.out_repo.repository_path = "org/sub/docs".to_string();
+                c.open_pull_request = false;
+            }),
+            ("gitlab path with subgroups", |c| {
+                c.out_repo.repository_path = "org/sub/docs".to_string();
+            }),
+        ] {
+            let mut config = config_with_in_repos("[]").expect("config to deserialize");
+            change_config(&mut config);
+            config
+                .validate()
+                .unwrap_or_else(|e| panic!("{case} to be valid: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn parse_raw_diff_ok() {
+        let sha = "0".repeat(40);
+        let raw = format!(
+            ":100644 100644 {sha} {sha} M\0docs/a.md\0\
+             :000000 100644 {sha} {sha} A\0we ird\nname.md\0\
+             :100644 000000 {sha} {sha} D\0.github/x.yml\0\
+             :000000 120000 {sha} {sha} A\0link\0\
+             :100644 100644 {sha} {sha} R100\0old.md\0new.md\0"
+        );
+
+        assert_eq!(
+            parse_raw_diff(raw.as_bytes()).expect("raw diff to parse"),
+            [
+                change("100644", "100644", "docs/a.md"),
+                change("000000", "100644", "we ird\nname.md"),
+                change("100644", "000000", ".github/x.yml"),
+                change("000000", "120000", "link"),
+                change("100644", "100644", "old.md"),
+                change("100644", "100644", "new.md"),
+            ]
+        );
+        assert_eq!(parse_raw_diff(b"").expect("empty diff to parse"), []);
+    }
+
+    #[test]
+    fn parse_raw_diff_err_when_malformed() {
+        let sha = "0".repeat(40);
+        for raw in [
+            "docs/a.md\0".to_string(),
+            format!(":100644 100644 {sha} M\0docs/a.md\0"),
+            format!(":100644 100644 {sha} {sha} M\0"),
+            format!(":100644 100644 {sha} {sha} R100\0old.md\0"),
+            format!(":100644 100644 {sha} {sha} M\0docs/a.md"),
+        ] {
+            assert!(parse_raw_diff(raw.as_bytes()).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn ensure_changes_are_publishable_ok() {
+        let changes = [
+            change("100644", "100644", "documents/test-concept/01.md"),
+            change("000000", "100644", "README.md"),
+            change("100644", "000000", "old.md"),
+            change("100755", "100755", "scripts/x.sh"),
+            // only exact components are forbidden
+            change("000000", "100644", "docs/.github-notes.md"),
+            change("000000", "100644", "docs/gitlab-ci.yml.md"),
+            change("000000", "100644", ".gitignore"),
+            change("000000", "100644", "docs/jenkinsfile-howto.md"),
+            change("000000", "100644", "docs/travis.yml.md"),
+        ];
+        ensure_changes_are_publishable(&changes).expect("documentation changes to be allowed");
+    }
+
+    #[test]
+    fn ensure_changes_are_publishable_err_lists_offending_paths() {
+        for offending in [
+            change("000000", "100644", ".github/workflows/ci.yml"),
+            change("100644", "100644", ".github/CODEOWNERS"),
+            change("100644", "000000", ".github/workflows/ci.yml"),
+            change("000000", "100644", ".GitHub/workflows/ci.yml"),
+            change("000000", "100644", ".gitlab-ci.yml"),
+            change("000000", "100644", ".gitlab/ci/build.yml"),
+            change("000000", "100644", ".gitmodules"),
+            change("000000", "100644", "docs/.gitattributes"),
+            change("000000", "100644", "sub/.git/config"),
+            change("000000", "100644", ".circleci/config.yml"),
+            change("000000", "100644", ".travis.yml"),
+            change("000000", "100644", "azure-pipelines.yml"),
+            change("000000", "100644", ".azure-pipelines/build.yml"),
+            change("000000", "100644", "Jenkinsfile"),
+            change("000000", "100644", "ci/jenkinsfile"),
+            change("000000", "100644", ".buildkite/pipeline.yml"),
+            change("000000", "100644", ".drone.yml"),
+            change("000000", "100644", "appveyor.yml"),
+            change("100644", "100644", ".appveyor.yml"),
+            change("000000", "120000", "docs/link.md"),
+            change("120000", "000000", "docs/link.md"),
+            change("100644", "120000", "docs/typechange.md"),
+            change("000000", "160000", "docs/submodule"),
+        ] {
+            let changes = [change("100644", "100644", "docs/ok.md"), offending.clone()];
+            let err = ensure_changes_are_publishable(&changes)
+                .expect_err("offending change to be refused");
+            assert!(
+                err.to_string().contains(&format!("{:?}", offending.path)),
+                "{offending:?} not listed in {err}"
+            );
+            assert!(
+                !err.to_string().contains("docs/ok.md"),
+                "allowed path listed in {err}"
+            );
+        }
+    }
+
+    /// clone of `bare_repo_with_branches` on main with a README.md, a symlink and a .github file
+    /// committed, as the out repo looks after `clone`
+    fn out_repo_clone(dir: &Path) -> std::path::PathBuf {
+        let source = bare_repo_with_branches(dir);
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+        run_git(
+            dir,
+            &build_clone_args(source.to_string(), None, Some("out")),
+            isolated_envs(),
+        )
+        .expect("clone to succeed");
+        let clone = dir.join("out");
+        std::fs::write(clone.join("README.md"), "readme\n").expect("to write README.md");
+        std::fs::create_dir(clone.join(".github")).expect("to create .github");
+        std::fs::write(clone.join(".github/existing.yml"), "x\n").expect("to write a .github file");
+        std::os::unix::fs::symlink("README.md", clone.join("existing-link"))
+            .expect("to create the symlink");
+        git_ok(&clone, &["add", "--all"]);
+        git_ok(
+            &clone,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--quiet",
+                "-m",
+                "base",
+            ],
+        );
+        clone
+    }
+
+    const TEST_BRANCH: &str = "regslop/20261213-153012";
+
+    fn commit_in_test(clone: &Path) -> anyhow::Result<Vec<StagedChange>> {
+        commit_all_to_new_branch_with_envs(
+            clone,
+            TEST_BRANCH,
+            "regslop: test",
+            "bot@example.com",
+            &isolated_envs(),
+        )
+    }
+
+    #[test]
+    fn commit_all_to_new_branch_ok() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let clone = out_repo_clone(dir.path());
+        let base_commit = git_ok(&clone, &["rev-parse", "HEAD"]);
+        // both would make a plain `git commit` fail: signing needs a key, the hook rejects
+        git_ok(&clone, &["config", "commit.gpgsign", "true"]);
+        git_ok(&clone, &["config", "gpg.program", "false"]);
+        let hook = clone.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("to write the hook");
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("to make the hook executable");
+        std::fs::write(clone.join("README.md"), "changed\n").expect("to change README.md");
+        std::fs::create_dir(clone.join("docs")).expect("to create docs");
+        std::fs::write(clone.join("docs/new.md"), "new\n").expect("to write docs/new.md");
+
+        let mut changes = commit_in_test(&clone).expect("commit to succeed");
+
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            changes,
+            [
+                change("100644", "100644", "README.md"),
+                change("000000", "100644", "docs/new.md"),
+            ]
+        );
+        assert_eq!(git_ok(&clone, &["branch", "--show-current"]), TEST_BRANCH);
+        assert_eq!(
+            git_ok(&clone, &["log", "-1", "--format=%an <%ae>|%cn <%ce>|%s|%P"]),
+            format!(
+                "regslop <bot@example.com>|regslop <bot@example.com>|regslop: test|{base_commit}"
+            )
+        );
+        assert_eq!(
+            git_ok(&clone, &["status", "--porcelain"]),
+            "",
+            "everything committed"
+        );
+    }
+
+    #[test]
+    fn commit_all_to_new_branch_ok_nothing_to_commit() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let clone = out_repo_clone(dir.path());
+
+        let changes = commit_in_test(&clone).expect("nothing to commit to succeed");
+
+        assert_eq!(changes, []);
+        assert_eq!(git_ok(&clone, &["branch", "--show-current"]), "main");
+        assert_eq!(
+            git_ok(&clone, &["branch", "--list", "regslop/*"]),
+            "",
+            "no branch created"
+        );
+    }
+
+    #[test]
+    fn commit_all_to_new_branch_err_when_changes_are_forbidden() {
+        fn write(clone: &Path, path: &str) {
+            let path = clone.join(path);
+            std::fs::create_dir_all(path.parent().expect("path to have a parent"))
+                .expect("to create the parent dirs");
+            std::fs::write(path, "x\n").expect("to write the file");
+        }
+        for (case, make_change, expected_in_err) in [
+            (
+                "workflow",
+                (|c: &Path| write(c, ".github/workflows/ci.yml")) as fn(&Path),
+                "\".github/workflows/ci.yml\"",
+            ),
+            (
+                "gitlab ci",
+                |c: &Path| write(c, ".gitlab-ci.yml"),
+                "\".gitlab-ci.yml\"",
+            ),
+            (
+                "third-party ci in the root",
+                |c: &Path| write(c, ".travis.yml"),
+                "\".travis.yml\"",
+            ),
+            (
+                "nested gitattributes",
+                |c: &Path| write(c, "docs/.gitattributes"),
+                "\"docs/.gitattributes\"",
+            ),
+            (
+                "gitmodules",
+                |c: &Path| write(c, ".gitmodules"),
+                "\".gitmodules\"",
+            ),
+            (
+                "new symlink",
+                |c: &Path| {
+                    std::os::unix::fs::symlink("/etc/passwd", c.join("link.md"))
+                        .expect("to create the symlink")
+                },
+                "\"link.md\": not a regular file",
+            ),
+            (
+                "deleted symlink",
+                |c: &Path| {
+                    std::fs::remove_file(c.join("existing-link")).expect("to delete the symlink")
+                },
+                "\"existing-link\": not a regular file",
+            ),
+            (
+                "symlink replaced by a file",
+                |c: &Path| {
+                    std::fs::remove_file(c.join("existing-link")).expect("to delete the symlink");
+                    write(c, "existing-link");
+                },
+                "\"existing-link\": not a regular file",
+            ),
+            (
+                "renamed out of .github",
+                |c: &Path| {
+                    std::fs::rename(c.join(".github/existing.yml"), c.join("existing.yml"))
+                        .expect("to rename")
+                },
+                "\".github/existing.yml\"",
+            ),
+            (
+                "embedded repository",
+                |c: &Path| {
+                    let sub = c.join("docs/sub");
+                    std::fs::create_dir_all(&sub).expect("to create docs/sub");
+                    git_ok(&sub, &["init", "--quiet"]);
+                    git_ok(
+                        &sub,
+                        &[
+                            "-c",
+                            "user.name=t",
+                            "-c",
+                            "user.email=t@t",
+                            "commit",
+                            "--quiet",
+                            "--allow-empty",
+                            "-m",
+                            "sub",
+                        ],
+                    );
+                },
+                "\"docs/sub\": not a regular file",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("to create a temp dir");
+            let clone = out_repo_clone(dir.path());
+            let base_commit = git_ok(&clone, &["rev-parse", "HEAD"]);
+            make_change(&clone);
+            write(&clone, "docs/allowed.md");
+
+            let err = commit_in_test(&clone).expect_err("forbidden change to be refused");
+
+            assert!(
+                err.to_string().contains(expected_in_err),
+                "{case}: {expected_in_err:?} not in {err}"
+            );
+            assert!(
+                err.to_string().contains("refusing to commit"),
+                "{case}: {err}"
+            );
+            assert_eq!(
+                git_ok(&clone, &["rev-parse", "HEAD"]),
+                base_commit,
+                "{case}"
+            );
+            assert_eq!(
+                git_ok(&clone, &["branch", "--show-current"]),
+                "main",
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_branch_ok() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+
+        for (branch, expected_branch) in [(None, "main"), (Some("develop"), "develop")] {
+            let target = tempfile::tempdir().expect("to create a temp dir for the clone");
+            let args = build_clone_args(source.to_string(), branch, Some("out"));
+            run_git(target.path(), &args, isolated_envs()).expect("clone to succeed");
+
+            assert_eq!(
+                current_branch(&target.path().join("out")).expect("current branch to be read"),
+                expected_branch
+            );
+        }
+    }
+
+    #[test]
+    fn build_push_args_ok() {
+        assert_eq!(
+            build_push_args(REPO_URL.to_string(), TEST_BRANCH),
+            [
+                "push",
+                "--no-verify",
+                "--",
+                REPO_URL,
+                "refs/heads/regslop/20261213-153012:refs/heads/regslop/20261213-153012",
+            ]
+        );
+    }
+
+    #[test]
+    fn run_git_ok_pushes_new_branch_without_force() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let clone = out_repo_clone(dir.path());
+        let source = dir.path().join("source.git");
+        let source_url = source
+            .to_str()
+            .expect("temp path to be valid UTF-8")
+            .to_string();
+        std::fs::write(clone.join("README.md"), "changed\n").expect("to change README.md");
+        commit_in_test(&clone).expect("commit to succeed");
+
+        run_git(
+            &clone,
+            &build_push_args(source_url.clone(), TEST_BRANCH),
+            isolated_envs(),
+        )
+        .expect("push to succeed");
+
+        let pushed = git_ok(&clone, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            git_ok(
+                &source,
+                &["rev-parse", &format!("refs/heads/{TEST_BRANCH}")]
+            ),
+            pushed
+        );
+
+        // a diverged branch of the same name must not be overwritten
+        git_ok(
+            &clone,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--quiet",
+                "--amend",
+                "-m",
+                "diverged",
+            ],
+        );
+        let err = run_git(
+            &clone,
+            &build_push_args(source_url, TEST_BRANCH),
+            isolated_envs(),
+        )
+        .expect_err("non fast-forward push to be rejected");
+        assert!(err.to_string().contains("rejected"), "{err}");
+        assert_eq!(
+            git_ok(
+                &source,
+                &["rev-parse", &format!("refs/heads/{TEST_BRANCH}")]
+            ),
+            pushed,
+            "remote branch unchanged"
+        );
     }
 }
