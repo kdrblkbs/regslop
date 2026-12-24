@@ -15,6 +15,7 @@ mod converse;
 mod git;
 mod harness;
 mod log;
+mod merge_request;
 mod tools;
 mod transcript;
 mod util;
@@ -118,8 +119,18 @@ fn run() -> anyhow::Result<()> {
 
     let sandbox = util::prepare_sandbox(SANDBOX_ROOT, SANDBOX_IN, SANDBOX_OUT)?;
     clone_repos(&config.git, &sandbox)?;
+    if config.git.merge_request.enabled {
+        // before the model run: it costs money, and its results may be lost if publishing fails
+        git::check_target_branch(&config.git, &sandbox.out_dir)
+            .context("can't open a merge request after the run")?;
+    }
 
-    harness::run(&sandbox, Path::new(TRANSCRIPT_PATH), &config.bedrock)
+    harness::run(&sandbox, Path::new(TRANSCRIPT_PATH), &config.bedrock)?;
+
+    if config.git.merge_request.enabled {
+        merge_request::publish(&config.git, &sandbox.out_dir)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

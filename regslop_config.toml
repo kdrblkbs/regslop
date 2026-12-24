@@ -10,7 +10,19 @@ in_repos = [
     { repository_path = "example-org/inventory-service", source_branch = "main" },
     { repository_path = "example-org/inventory-web", source_branch = "main" },
 ]
+# the merge request targets source_branch, set the optional target_branch to target another one
 out_repo = { repository_path = "example-org/inventory-regulatory", source_branch = "main" }
+
+# pushes the changes in out_repo and opens a merge request (github: pull request) after the run
+[git.merge_request]
+# optional, defaults to false. read the warning in the README before enabling it
+enabled = false
+# optional: every run that changes something pushes a new branch, this prefix plus a timestamp
+branch_prefix = "regslop/update-"
+# optional: set to false if the repository doesn't support draft pull requests
+draft = true
+# optional
+title = "Update regulatory documentation"
 
 [bedrock]
 # required: set the token here or via the env var REGSLOP_BEDROCK__TOKEN

@@ -5,6 +5,10 @@ use anyhow::Context;
 use base64::prelude::*;
 use serde::Deserialize;
 
+const COMMIT_NAME: &str = "regslop";
+const COMMIT_EMAIL: &str = "regslop@localhost";
+const COMMIT_MESSAGE: &str = "Update regulatory documentation";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Provider {
@@ -46,7 +50,29 @@ impl InRepository {
 pub(crate) struct OutRepository {
     pub(crate) repository_path: String,
     pub(crate) source_branch: Option<String>,
-    // TODO add target_branch
+    /// branch the merge request targets, defaults to the branch that was cloned
+    pub(crate) target_branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct MergeRequestConfig {
+    pub(crate) enabled: bool,
+    /// every run that changes something pushes a new branch: this prefix plus a timestamp
+    pub(crate) branch_prefix: String,
+    pub(crate) draft: bool,
+    pub(crate) title: String,
+}
+
+impl Default for MergeRequestConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            branch_prefix: "regslop/update-".to_string(),
+            draft: true,
+            title: "Update regulatory documentation".to_string(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -58,6 +84,8 @@ pub(crate) struct GitConfig {
     pub(crate) token: String,
     pub(crate) in_repos: Vec<InRepository>,
     pub(crate) out_repo: OutRepository,
+    #[serde(default)]
+    pub(crate) merge_request: MergeRequestConfig,
 }
 
 impl GitConfig {
@@ -86,8 +114,42 @@ impl GitConfig {
             }
             seen.push((key, &repo.repository_path));
         }
+        if self.merge_request.enabled {
+            self.validate_merge_request()?;
+        }
         Ok(())
     }
+
+    fn validate_merge_request(&self) -> anyhow::Result<()> {
+        let MergeRequestConfig {
+            branch_prefix,
+            title,
+            ..
+        } = &self.merge_request;
+        anyhow::ensure!(
+            is_valid_push_branch(&push_branch(branch_prefix, "20260101-000000")),
+            "invalid merge_request branch_prefix {branch_prefix:?}: expected the start of a branch \
+             name like regslop/update- consisting of ascii letters, digits, '-', '_', '.' and '/'"
+        );
+        anyhow::ensure!(!title.trim().is_empty(), "the merge_request title is empty");
+        Ok(())
+    }
+}
+
+fn push_branch(prefix: &str, timestamp: &str) -> String {
+    format!("{prefix}{timestamp}")
+}
+
+/// stricter than git, which is fine for a branch that only regslop writes to
+fn is_valid_push_branch(branch: &str) -> bool {
+    !branch.starts_with('-')
+        && branch.split('/').all(|segment| {
+            is_valid_path_segment(segment)
+                && !segment.starts_with('.')
+                && !segment.ends_with('.')
+                && !segment.ends_with(".lock")
+                && !segment.contains("..")
+        })
 }
 
 /// the directory name git itself would pick for the clone url
@@ -108,12 +170,7 @@ fn auth_envs(
     base_url: &str,
     git_token: &str,
 ) -> anyhow::Result<Vec<(&'static str, String)>> {
-    let url = parse_base_url(base_url)?;
-    anyhow::ensure!(
-        url.scheme() == "https",
-        "base_url {base_url:?} must use https, the token is never sent over {:?}",
-        url.scheme()
-    );
+    let url = parse_https_base_url(base_url)?;
     Ok(vec![
         ("GIT_CONFIG_COUNT", "2".to_string()),
         (
@@ -135,6 +192,17 @@ fn parse_base_url(base_url: &str) -> anyhow::Result<reqwest::Url> {
         base.push('/');
     }
     reqwest::Url::parse(&base).with_context(|| format!("invalid base_url {base_url:?}"))
+}
+
+/// for everything that sends the token
+pub(crate) fn parse_https_base_url(base_url: &str) -> anyhow::Result<reqwest::Url> {
+    let url = parse_base_url(base_url)?;
+    anyhow::ensure!(
+        url.scheme() == "https",
+        "base_url {base_url:?} must use https, the token is never sent over {:?}",
+        url.scheme()
+    );
+    Ok(url)
 }
 
 fn is_valid_path_segment(segment: &str) -> bool {
@@ -183,13 +251,19 @@ fn build_clone_args(
     args
 }
 
-fn run_git(working_dir: &Path, args: &[String], envs: Vec<(&str, String)>) -> anyhow::Result<()> {
+/// returns stdout without surrounding whitespace
+fn run_git<S: AsRef<str>>(
+    working_dir: &Path,
+    args: &[S],
+    envs: Vec<(&str, String)>,
+) -> anyhow::Result<String> {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     let output = Command::new("git")
         .current_dir(working_dir)
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(envs)
-        .args(args)
+        .args(&args)
         .output()
         .with_context(|| {
             format!(
@@ -210,7 +284,7 @@ fn run_git(working_dir: &Path, args: &[String], envs: Vec<(&str, String)>) -> an
         );
     }
 
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// redirects are not followed (http.followRedirects=false) so the token is never sent to another
@@ -236,7 +310,167 @@ pub(crate) fn clone(
     let repo_url = build_repo_url(&config.base_url, repository_path)?;
     let auth_env = auth_envs(config.provider, &config.base_url, &config.token)?;
     let clone_args = build_clone_args(repo_url, source_branch, local_name);
-    run_git(working_dir.as_ref(), &clone_args, auth_env)
+    run_git(working_dir.as_ref(), &clone_args, auth_env)?;
+    Ok(())
+}
+
+/// What [`commit_and_push`] pushed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pushed {
+    pub(crate) branch: String,
+    pub(crate) target_branch: String,
+    pub(crate) changed_files: usize,
+}
+
+/// Checks that the clone of `out_repo` below `out_dir` has a branch the merge request can target.
+/// Meant to be called before the paid model run, whose results would otherwise be lost.
+pub(crate) fn check_target_branch(config: &GitConfig, out_dir: &Path) -> anyhow::Result<()> {
+    let out_repo = &config.out_repo;
+    let repo_dir = out_dir.join(default_local_name(&out_repo.repository_path));
+    // no credentials needed, this only looks at the local clone
+    resolve_target_branch(&repo_dir, out_repo.target_branch.as_deref(), &[])?;
+    Ok(())
+}
+
+/// Commits everything that changed in the clone of `out_repo` below `out_dir` and pushes it to
+/// a new branch. `None` if nothing changed.
+pub(crate) fn commit_and_push(
+    config: &GitConfig,
+    out_dir: &Path,
+) -> anyhow::Result<Option<Pushed>> {
+    let out_repo = &config.out_repo;
+    let repo_url = build_repo_url(&config.base_url, &out_repo.repository_path)?;
+    let auth_env = auth_envs(config.provider, &config.base_url, &config.token)?;
+    commit_and_push_to(
+        &out_dir.join(default_local_name(&out_repo.repository_path)),
+        &repo_url,
+        out_repo.target_branch.as_deref(),
+        &config.merge_request.branch_prefix,
+        &auth_env,
+    )
+}
+
+fn commit_and_push_to(
+    repo_dir: &Path,
+    repo_url: &str,
+    target_branch: Option<&str>,
+    branch_prefix: &str,
+    envs: &[(&'static str, String)],
+) -> anyhow::Result<Option<Pushed>> {
+    run_git(repo_dir, &["add", "--all"], envs.to_vec())?;
+    let changed = run_git(
+        repo_dir,
+        &["diff", "--cached", "--name-only"],
+        envs.to_vec(),
+    )?;
+    if changed.is_empty() {
+        return Ok(None);
+    }
+
+    let target_branch = resolve_target_branch(repo_dir, target_branch, envs)?;
+
+    // hooks and signing can only come from the global git config of the machine regslop runs on,
+    // they are not meant for these commits
+    let mut commit_envs = envs.to_vec();
+    commit_envs.extend(commit_identity_envs());
+    run_git(
+        repo_dir,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "--message",
+            COMMIT_MESSAGE,
+        ],
+        commit_envs,
+    )?;
+    let branch = push_branch(branch_prefix, &commit_timestamp(repo_dir, envs)?);
+    push_new_branch(repo_dir, repo_url, &branch, envs)?;
+
+    Ok(Some(Pushed {
+        branch,
+        target_branch,
+        changed_files: changed.lines().count(),
+    }))
+}
+
+/// commit time of HEAD in UTC, e.g. 20260131-235959
+fn commit_timestamp(repo_dir: &Path, envs: &[(&'static str, String)]) -> anyhow::Result<String> {
+    let mut envs = envs.to_vec();
+    envs.push(("TZ", "UTC0".to_string()));
+    run_git(
+        repo_dir,
+        &[
+            "log",
+            "-1",
+            "--format=%cd",
+            "--date=format-local:%Y%m%d-%H%M%S",
+        ],
+        envs,
+    )
+}
+
+/// Pushes HEAD to `branch`, fails if `branch` already exists.
+fn push_new_branch(
+    repo_dir: &Path,
+    repo_url: &str,
+    branch: &str,
+    envs: &[(&'static str, String)],
+) -> anyhow::Result<()> {
+    run_git(
+        repo_dir,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            "--no-signed",
+            // never overwrites anything, despite the name: the empty value after the colon means
+            // that the branch must not exist. a plain push could still fast-forward an existing one
+            &format!("--force-with-lease=refs/heads/{branch}:"),
+            "--",
+            repo_url,
+            &format!("HEAD:refs/heads/{branch}"),
+        ],
+        envs.to_vec(),
+    )?;
+    Ok(())
+}
+
+fn resolve_target_branch(
+    repo_dir: &Path,
+    target_branch: Option<&str>,
+    envs: &[(&'static str, String)],
+) -> anyhow::Result<String> {
+    // empty when a tag was cloned (detached HEAD)
+    let cloned_branch = run_git(repo_dir, &["branch", "--show-current"], envs.to_vec())?;
+    let target_branch = target_branch.unwrap_or(&cloned_branch);
+    anyhow::ensure!(
+        !target_branch.is_empty(),
+        "no branch to open the merge request into: source_branch of out_repo is not a branch, set \
+         target_branch"
+    );
+    run_git(
+        repo_dir,
+        &[
+            "show-ref",
+            "--verify",
+            &format!("refs/remotes/origin/{target_branch}"),
+        ],
+        envs.to_vec(),
+    )
+    .with_context(|| format!("target branch {target_branch:?} does not exist in out_repo"))?;
+    Ok(target_branch.to_string())
+}
+
+/// fixed, because a container or CI job usually has no git identity
+fn commit_identity_envs() -> [(&'static str, String); 4] {
+    [
+        ("GIT_AUTHOR_NAME", COMMIT_NAME.to_string()),
+        ("GIT_AUTHOR_EMAIL", COMMIT_EMAIL.to_string()),
+        ("GIT_COMMITTER_NAME", COMMIT_NAME.to_string()),
+        ("GIT_COMMITTER_EMAIL", COMMIT_EMAIL.to_string()),
+    ]
 }
 
 #[cfg(test)]
@@ -735,7 +969,9 @@ mod tests {
                 out_repo: OutRepository {
                     repository_path: path.to_string(),
                     source_branch: None,
+                    target_branch: None,
                 },
+                merge_request: MergeRequestConfig::default(),
             };
             let result = clone(&config, target.path(), path, None, None);
             assert!(result.is_err(), "{base_url} + {path} must be rejected");
@@ -877,6 +1113,272 @@ mod tests {
                 ),
                 branch
             );
+        }
+    }
+
+    fn config_with_merge_request(out_repo: &str, merge_request: &str) -> anyhow::Result<GitConfig> {
+        from_toml(&format!(
+            "provider = \"gitlab\"\nbase_url = \"https://gitlab.example.com\"\nin_repos = []\n\
+             [out_repo]\nrepository_path = \"group/docs\"\n{out_repo}\n{merge_request}"
+        ))
+    }
+
+    #[test]
+    fn merge_request_config_ok_defaults() {
+        for toml in ["", "[merge_request]"] {
+            let config = config_with_merge_request("", toml).expect("config to deserialize");
+            assert!(!config.merge_request.enabled, "must be opt-in");
+            assert_eq!(config.merge_request.branch_prefix, "regslop/update-");
+            assert!(config.merge_request.draft);
+            assert_eq!(
+                config.merge_request.title,
+                "Update regulatory documentation"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_request_config_err_when_field_is_unknown() {
+        assert!(config_with_merge_request("", "[merge_request]\nfoo = 1").is_err());
+    }
+
+    #[test]
+    fn merge_request_validate_ok() {
+        for (out_repo, merge_request) in [
+            ("", "enabled = true"),
+            (
+                "source_branch = \"main\"\ntarget_branch = \"develop\"",
+                "enabled = true\nbranch_prefix = \"docs/test-concept_1.x/\"",
+            ),
+            // not checked while disabled
+            ("", "branch_prefix = \"a b\""),
+        ] {
+            config_with_merge_request(out_repo, &format!("[merge_request]\n{merge_request}"))
+                .expect("config to deserialize")
+                .validate()
+                .unwrap_or_else(|e| panic!("{merge_request} to be valid: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn merge_request_validate_err_when_branch_prefix_or_title_is_invalid() {
+        for merge_request in [
+            "branch_prefix = \"-x\"",
+            "branch_prefix = \"a//b\"",
+            "branch_prefix = \"/a\"",
+            "branch_prefix = \"a..b\"",
+            "branch_prefix = \"a/.b\"",
+            "branch_prefix = \"a./b\"",
+            "branch_prefix = \"a.lock/\"",
+            "branch_prefix = \"a b\"",
+            "branch_prefix = \"a:refs/heads/main\"",
+            "title = \" \"",
+        ] {
+            let toml = format!("[merge_request]\nenabled = true\n{merge_request}");
+            let config = config_with_merge_request("", &toml).expect("config to deserialize");
+            assert!(
+                config.validate().is_err(),
+                "{merge_request} must be rejected"
+            );
+        }
+    }
+
+    const BRANCH_PREFIX: &str = "regslop/update-";
+
+    /// clones `source` like a run does, returns the path of the clone
+    fn clone_for_push(source: &Path, dir: &Path, branch: &str) -> std::path::PathBuf {
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+        let args = build_clone_args(source.to_string(), Some(branch), Some("clone"));
+        run_git(dir, &args, isolated_envs()).expect("clone to succeed");
+        dir.join("clone")
+    }
+
+    fn push(
+        source: &Path,
+        clone: &Path,
+        target_branch: Option<&str>,
+    ) -> anyhow::Result<Option<Pushed>> {
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+        commit_and_push_to(
+            clone,
+            source,
+            target_branch,
+            BRANCH_PREFIX,
+            &isolated_envs(),
+        )
+    }
+
+    fn write(dir: &Path, name: &str, contents: &str) {
+        std::fs::write(dir.join(name), contents).expect("to write the file");
+    }
+
+    #[test]
+    fn commit_and_push_ok_with_new_edited_and_deleted_files() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        let seed = dir.path().join("seed");
+        write(&seed, "edited.md", "old");
+        write(&seed, "deleted.md", "old");
+        git_ok(&seed, &["add", "--all"]);
+        git_ok(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-m",
+                "docs",
+            ],
+        );
+        git_ok(&seed, &["push", "origin", "HEAD:refs/heads/main"]);
+        let main_before = git_ok(&source, &["rev-parse", "main"]);
+        let clone = clone_for_push(&source, dir.path(), "main");
+        write(&clone, "new.md", "new");
+        write(&clone, "edited.md", "new");
+        std::fs::remove_file(clone.join("deleted.md")).expect("to delete the file");
+
+        let pushed = push(&source, &clone, None)
+            .expect("push to succeed")
+            .expect("changes to be pushed");
+
+        assert_eq!(pushed.target_branch, "main");
+        assert_eq!(pushed.changed_files, 3);
+        let branch = pushed.branch.as_str();
+        let timestamp = branch.strip_prefix(BRANCH_PREFIX).expect("the prefix");
+        let shape = timestamp.replace(|c: char| c.is_ascii_digit(), "0");
+        assert_eq!(shape, "00000000-000000", "{branch}");
+        assert_eq!(
+            git_ok(&source, &["diff", "--name-status", "main", branch]),
+            "D\tdeleted.md\nM\tedited.md\nA\tnew.md"
+        );
+        assert_eq!(
+            git_ok(&source, &["log", "-1", "--format=%an %ae %cn", branch]),
+            "regslop regslop@localhost regslop"
+        );
+        assert_eq!(git_ok(&source, &["rev-parse", "main"]), main_before);
+    }
+
+    #[test]
+    fn commit_and_push_ok_none_without_changes() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        let clone = clone_for_push(&source, dir.path(), "main");
+
+        let refs_before = git_ok(&source, &["show-ref"]);
+
+        let pushed = push(&source, &clone, None).expect("no error");
+
+        assert_eq!(pushed, None);
+        assert_eq!(git_ok(&source, &["show-ref"]), refs_before);
+    }
+
+    #[test]
+    fn commit_timestamp_ok_in_utc() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        git_ok(dir.path(), &["init"]);
+        let mut envs = isolated_envs();
+        envs.extend(commit_identity_envs());
+        envs.push(("GIT_COMMITTER_DATE", "2026-01-31T23:30:05-0200".to_string()));
+        let args = ["commit", "--allow-empty", "--message", "x"];
+        run_git(dir.path(), &args, envs).expect("commit to succeed");
+
+        let timestamp = commit_timestamp(dir.path(), &isolated_envs()).expect("a timestamp");
+
+        assert_eq!(timestamp, "20260201-013005");
+    }
+
+    #[test]
+    fn push_new_branch_err_when_branch_exists() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        let source_url = source.to_str().expect("temp path to be valid UTF-8");
+        // develop is ahead of main, so a plain push to main would be a fast-forward
+        let clone = clone_for_push(&source, dir.path(), "develop");
+        let refs_before = git_ok(&source, &["show-ref"]);
+
+        push_new_branch(&clone, source_url, "main", &isolated_envs())
+            .expect_err("existing branch to be refused");
+        assert_eq!(git_ok(&source, &["show-ref"]), refs_before);
+
+        push_new_branch(&clone, source_url, "new", &isolated_envs()).expect("push to succeed");
+        assert_eq!(
+            git_ok(&source, &["rev-parse", "new"]),
+            git_ok(&source, &["rev-parse", "develop"])
+        );
+    }
+
+    #[test]
+    fn commit_and_push_ok_from_tag_with_target_branch() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        git_ok(&source, &["tag", "v1", "main"]);
+        let clone = clone_for_push(&source, dir.path(), "v1");
+        write(&clone, "new.md", "new");
+
+        let err = push(&source, &clone, None).expect_err("target to be required");
+        assert!(err.to_string().contains("set target_branch"), "{err}");
+
+        let pushed = push(&source, &clone, Some("develop"))
+            .expect("push to succeed")
+            .expect("changes to be pushed");
+        assert_eq!(pushed.target_branch, "develop");
+    }
+
+    #[test]
+    fn commit_and_push_err_when_target_branch_is_missing() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        let refs_before = git_ok(&source, &["show-ref"]);
+        let clone = clone_for_push(&source, dir.path(), "main");
+        write(&clone, "new.md", "new");
+
+        let err = push(&source, &clone, Some("missing")).expect_err("push to fail");
+
+        assert!(
+            err.to_string()
+                .contains("\"missing\" does not exist in out_repo"),
+            "{err}"
+        );
+        assert_eq!(git_ok(&source, &["show-ref"]), refs_before);
+    }
+
+    #[test]
+    fn check_target_branch_ok_and_err() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        git_ok(&source, &["tag", "v1", "main"]);
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+
+        for (cloned, target_branch, expected_err) in [
+            ("main", None, None),
+            ("main", Some("develop"), None),
+            ("v1", Some("main"), None),
+            (
+                "main",
+                Some("missing"),
+                Some("\"missing\" does not exist in out_repo"),
+            ),
+            ("v1", None, Some("set target_branch")),
+        ] {
+            let out_dir = tempfile::tempdir().expect("to create a temp dir");
+            let branch_arg = format!("--branch={cloned}");
+            git_ok(out_dir.path(), &["clone", &branch_arg, source, "docs"]);
+            let out_repo =
+                target_branch.map_or(String::new(), |t| format!("target_branch = \"{t}\""));
+            let config = config_with_merge_request(&out_repo, "[merge_request]\nenabled = true")
+                .expect("valid config");
+
+            let result = check_target_branch(&config, out_dir.path());
+
+            match expected_err {
+                None => result.expect("target branch to be accepted"),
+                Some(expected) => {
+                    let err = result.expect_err("target branch to be refused").to_string();
+                    assert!(err.contains(expected), "{err}");
+                }
+            }
         }
     }
 }
