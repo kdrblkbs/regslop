@@ -69,7 +69,7 @@ docker run --rm \
 - `--user "$(id -u):$(id -g)"` runs the container as your user so it can write to that directory. The files it creates will be owned by you, not by root.
 - `--rm` deletes the container after it exits. Your files are safe because they live in the mounted directory.
 
-**Config only.** You can also mount just the config file, read-only. The sandbox then lives inside the container and is **deleted when the container exits**. The same goes for the transcript. This is only useful once regslop pushes its results by itself, which it doesn't do yet:
+**Config only.** You can also mount just the config file, read-only. The sandbox then lives inside the container and is **deleted when the container exits**. The same goes for the transcript. This is only useful when regslop pushes its results by itself, see [Merge requests](#merge-requests):
 
 ```sh
 docker run --rm \
@@ -91,6 +91,38 @@ docker run --rm \
 Run `regslop --help` for all options.
 
 > **Never mount a directory at `/work/regslop_sandbox`.** On every run regslop deletes that directory recursively. If it is a mount, regslop first **deletes everything inside the mounted directory on your machine** and only then fails, because the mount point itself can't be removed.
+
+## Merge requests
+
+With `enabled = true` in `[git.merge_request]`, regslop commits the changes in `out_repo` after a successful run, pushes them and opens a merge request (a pull request on GitHub). It is off by default.
+
+```toml
+[git]
+# target_branch is optional, the default is the branch that was cloned
+out_repo = { repository_path = "example-org/docs", source_branch = "main", target_branch = "main" }
+
+[git.merge_request]
+enabled = true                            # default: false
+branch_prefix = "regslop/update-"         # default
+draft = true                              # default
+title = "Update regulatory documentation" # default
+```
+
+- **Every run opens its own merge request.** A run that changes something pushes a new branch, `branch_prefix` plus a UTC timestamp, e.g. `regslop/update-20260131-235959`. Existing branches are never overwritten.
+- Every run starts from `source_branch`, not from earlier merge requests that are still open. Close outdated ones by hand, otherwise they pile up and may conflict with each other.
+- If the run fails, nothing is pushed. If nothing changed, no merge request is opened.
+- If `source_branch` is a tag, `target_branch` is required.
+- GitHub doesn't offer draft pull requests for every private repository, depending on the plan. Set `draft = false` there.
+
+> **Model output is pushed without review.** Everything the model writes in `out_repo` is pushed before a human sees it, and `draft = true` doesn't change that. The model reads untrusted text from your repositories, so a prompt injection there can influence what it writes:
+>
+> - **It can trigger CI.** The push and the merge request can start pipelines that run files the model changed, e.g. `.gitlab-ci.yml`, build scripts or Makefiles, with access to the runners and any secrets available to those pipelines.
+> - **It can expose source code.** Contents of `in_repos`, including committed secrets, can end up in the pushed branch. Only enable this if everyone who can read `out_repo` may also see the source repositories.
+
+**Token permissions.** The `[git]` token also needs write access to `out_repo`:
+
+- GitHub, fine-grained token: "Contents" and "Pull requests", both read and write. Classic token: `repo`.
+- GitLab: the scopes `api` and `write_repository`, with at least the Developer role.
 
 ## Log and transcript
 
