@@ -7,5 +7,6 @@ regslop_sandbox/
 regslop_transcript.json
 regslop_transcript.json.tmp
 regslop_config.toml
+regslop_config.*.toml
 .env
 bedrock-token.sh
