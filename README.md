@@ -99,7 +99,7 @@ With `enabled = true` in `[git.merge_request]`, regslop commits the changes in `
 ```toml
 [git]
 # target_branch is optional, the default is the branch that was cloned
-out_repo = { repository_path = "example-org/docs", source_branch = "main", target_branch = "main" }
+out_repo = { repository_path = "example-org/docs", source_branch = "main", target_branch = "main", writable_paths = ["documents", "REGULATORY_STATUS_REPORT.md"] }
 
 [git.merge_request]
 enabled = true                            # default: false
@@ -108,15 +108,17 @@ draft = true                              # default
 title = "Update regulatory documentation" # default
 ```
 
+- **`writable_paths` is required.** It lists the only files and directories in `out_repo` that the model may change, relative to the root of the repository. They must exist, except for a file with an extension such as `REGULATORY_STATUS_REPORT.md`, which the run can create in an existing directory. Changes anywhere else are refused and never pushed. Without merge requests it is optional, but still recommended.
+- **CI and git configuration can never be changed**, even in a writable path: `.gitlab-ci.yml`, `.gitlab/`, `.github/`, `Jenkinsfile`, `.gitattributes` and similar files. This list can't cover everything a pipeline runs, that is what `writable_paths` is for.
 - **Every run opens its own merge request.** A run that changes something pushes a new branch, `branch_prefix` plus a UTC timestamp, e.g. `regslop/update-20260131-235959`. Existing branches are never overwritten.
 - Every run starts from `source_branch`, not from earlier merge requests that are still open. Close outdated ones by hand, otherwise they pile up and may conflict with each other.
 - If the run fails, nothing is pushed. If nothing changed, no merge request is opened.
 - If `source_branch` is a tag, `target_branch` is required.
 - GitHub doesn't offer draft pull requests for every private repository, depending on the plan. Set `draft = false` there.
 
-> **Model output is pushed without review.** Everything the model writes in `out_repo` is pushed before a human sees it, and `draft = true` doesn't change that. The model reads untrusted text from your repositories, so a prompt injection there can influence what it writes:
+> **Model output is pushed without review.** Everything the model writes in `writable_paths` is pushed before a human sees it, and `draft = true` doesn't change that. The model reads untrusted text from your repositories, so a prompt injection there can influence what it writes:
 >
-> - **It can trigger CI.** The push and the merge request can start pipelines that run files the model changed, e.g. `.gitlab-ci.yml`, build scripts or Makefiles, with access to the runners and any secrets available to those pipelines.
+> - **It can trigger CI.** The push and the merge request can start pipelines. If they run a file the model changed, its code runs with access to the runners and any secrets available to those pipelines. So never list a path in `writable_paths` that contains something a pipeline runs or loads, e.g. build scripts, Makefiles, included CI files or a `conf.py` for Sphinx.
 > - **It can expose source code.** Contents of `in_repos`, including committed secrets, can end up in the pushed branch. Only enable this if everyone who can read `out_repo` may also see the source repositories.
 
 **Token permissions.** The `[git]` token also needs write access to `out_repo`:

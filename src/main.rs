@@ -117,11 +117,12 @@ fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = load_config(&args.config)?;
 
-    let sandbox = util::prepare_sandbox(SANDBOX_ROOT, SANDBOX_IN, SANDBOX_OUT)?;
+    let mut sandbox = util::prepare_sandbox(SANDBOX_ROOT, SANDBOX_IN, SANDBOX_OUT)?;
     clone_repos(&config.git, &sandbox)?;
+    sandbox.writable = git::resolve_writable_paths(&config.git, &sandbox.out_dir)?;
     if config.git.merge_request.enabled {
         // before the model run: it costs money, and its results may be lost if publishing fails
-        git::check_target_branch(&config.git, &sandbox.out_dir)
+        git::check_publish(&config.git, &sandbox.out_dir)
             .context("can't open a merge request after the run")?;
     }
 
