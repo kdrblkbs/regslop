@@ -14,6 +14,7 @@ use serde_json::json;
 use tempfile::NamedTempFile;
 
 use crate::util::Sandbox;
+use crate::util::protected_component;
 
 pub(crate) const TOOL_LIST: &str = "list_files";
 pub(crate) const TOOL_READ: &str = "read_file";
@@ -75,8 +76,11 @@ pub(crate) fn get_all() -> Vec<(String, Tool)> {
                 description:
                     "Write a text file, replacing the whole file if it already exists. The \
                     path is relative to your working directory and the parent directory must \
-                    exist. Only files below out/ can be written. Files inside .git directories \
-                    can't be written."
+                    exist. Only files in the repository below out/ can be written, the run may limit \
+                    this further to some paths, file types and names, which the error then \
+                    explains. Don't use spaces in the names of new files. CI configuration, \
+                    CODEOWNERS, agent instructions like AGENTS.md and anything whose name starts \
+                    with .git can't be written."
                         .to_string(),
                 schema: json!({
                     "type": "object",
@@ -98,8 +102,10 @@ pub(crate) fn get_all() -> Vec<(String, Tool)> {
                     replace_all is true, so include enough surrounding text to make it unique. \
                     Prefer this over write_file for changes to existing files, use write_file to \
                     create a file or to rewrite one entirely. The path is relative to your \
-                    working directory. Only files below out/ can be edited. Files inside .git \
-                    directories and symlinks can't be edited."
+                    working directory. Only files in the repository below out/ can be edited, the \
+                    run may limit this further to some paths, file types and names, which the error then explains. CI \
+                    configuration, CODEOWNERS, agent instructions like AGENTS.md, anything whose name \
+                    starts with .git and symlinks can't be edited."
                         .to_string(),
                 schema: json!({
                     "type": "object",
@@ -203,7 +209,8 @@ fn resolve_in_sandbox(sandbox_root: &Path, path: &Path) -> anyhow::Result<PathBu
 }
 
 // for tools that change files: only files below out/ are allowed, the source repos in in/ are
-// evidence and must stay as they were cloned.
+// evidence and must stay as they were cloned. sandbox.writable limits this further: the model may
+// follow instructions hidden in a repo, and what it writes can be pushed and then run by CI.
 // resolves only the parent dir: the file may not exist yet, and a symlink as the last component
 // must not be followed, write_file and edit_file open it with O_NOFOLLOW. `action` names the tool
 // in the error, e.g. "cannot write 'x': ..."
@@ -227,6 +234,25 @@ fn resolve_writable_file(sandbox: &Sandbox, path: &str, action: &str) -> anyhow:
             "cannot {action} '{path}': access denied, only files below out/ can be changed"
         );
     }
+    // without the first component, the directory of the clone: a repo may be called .github
+    let in_repo: PathBuf = target
+        .strip_prefix(&sandbox.out_dir)?
+        .components()
+        .skip(1)
+        .collect();
+    if let Some(name) = protected_component(&in_repo) {
+        anyhow::bail!(
+            "cannot {action} '{path}': access denied, '{name}' is CI, git or agent configuration, \
+            which can't be changed"
+        );
+    }
+    let is_new = target
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    sandbox
+        .writable
+        .check(&target, &sandbox.root, is_new)
+        .map_err(|e| anyhow::anyhow!("cannot {action} '{path}': access denied, {e}"))?;
     Ok(target)
 }
 
@@ -788,6 +814,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::util::WritableFiles;
 
     // creates <tmp>/root as sandbox root and <tmp>/outside/secret next to it, so escape attempts
     // hit a real file and "access denied" can't be confused with "not found".
@@ -798,6 +825,14 @@ mod tests {
         root: PathBuf,
         // where write and edit are allowed
         out_dir: PathBuf,
+        writable: WritableFiles,
+    }
+
+    fn writable(paths: Vec<PathBuf>, extensions: Option<&[&str]>) -> WritableFiles {
+        WritableFiles {
+            paths,
+            extensions: extensions.map(|e| e.iter().map(ToString::to_string).collect()),
+        }
     }
 
     impl TestDirs {
@@ -811,6 +846,7 @@ mod tests {
             Self {
                 dir,
                 out_dir: root.clone(),
+                writable: writable(vec![root.clone()], None),
                 root,
             }
         }
@@ -821,6 +857,7 @@ mod tests {
             tmp.out_dir = tmp.join("out");
             fs::create_dir(tmp.join("in")).expect("to create in");
             fs::create_dir(&tmp.out_dir).expect("to create out");
+            tmp.writable = writable(vec![tmp.out_dir.clone()], None);
             tmp
         }
 
@@ -829,6 +866,7 @@ mod tests {
                 root: self.root.clone(),
                 in_dir: self.join("in"),
                 out_dir: self.out_dir.clone(),
+                writable: self.writable.clone(),
             };
             run(&sandbox, name, args)
         }
@@ -1879,6 +1917,139 @@ mod tests {
         );
     }
 
+    #[test]
+    fn write_and_edit_only_in_writable_paths() {
+        let mut tmp = TestDirs::with_in_and_out();
+        for path in [
+            "out/repo/documents/a.md",
+            "out/repo/documents-old/a.md",
+            "out/repo/REPORT.md",
+            "out/repo/Makefile",
+            "out/repo/ci/build.sh",
+        ] {
+            tmp.create(path, "original");
+        }
+        symlink("../ci", tmp.join("out/repo/documents/link")).expect("to create the symlink");
+        tmp.writable = writable(
+            vec![
+                tmp.join("out/repo/documents"),
+                tmp.join("out/repo/REPORT.md"),
+            ],
+            Some(&["md"]),
+        );
+
+        for path in ["out/repo/documents/a.md", "out/repo/REPORT.md"] {
+            tmp.edit(path, "original", "edited")
+                .unwrap_or_else(|e| panic!("editing '{path}' to succeed: {e}"));
+            tmp.write(path, "written")
+                .unwrap_or_else(|e| panic!("writing '{path}' to succeed: {e}"));
+        }
+        for path in [
+            "out/repo/Makefile",
+            "out/repo/ci/build.sh",
+            "out/repo/documents-old/a.md",
+            "out/repo/documents/../Makefile",
+            "out/repo/documents/link/build.sh",
+        ] {
+            let expected = "only files at or below 'out/repo/documents', 'out/repo/REPORT.md'";
+            assert_err_contains(tmp.write(path, "pwned"), expected, path);
+            assert_err_contains(tmp.edit(path, "original", "pwned"), expected, path);
+            assert_eq!(tmp.contents(path), "original", "{path}");
+        }
+    }
+
+    #[test]
+    fn write_and_edit_only_allowed_types_and_names() {
+        let mut tmp = TestDirs::with_in_and_out();
+        fs::create_dir_all(tmp.join("out/repo/documents/.roo")).expect("to create documents");
+        tmp.writable = writable(
+            vec![
+                tmp.join("out/repo/documents"),
+                tmp.join("out/repo/documents/metadata.yml"),
+            ],
+            Some(&["md"]),
+        );
+
+        // existing names with spaces are ok, new ones are not
+        tmp.create("out/repo/documents/Prüfung 1.md", "");
+        for name in ["Prüfung 1.md", "Prüfung-2.md", "metadata.yml"] {
+            let path = format!("out/repo/documents/{name}");
+            tmp.write(&path, "original").expect(name);
+            tmp.edit(&path, "original", "edited").expect(name);
+        }
+        let path = "out/repo/documents/a secrets.env b.md";
+        assert_err_contains(tmp.write(path, "pwned"), "must not contain spaces", path);
+        assert!(!tmp.join(path).exists());
+        for (name, expected) in [
+            ("mkdocs.yml", "only files with the extension .md"),
+            (".latexmkrc", "starts with '.'"),
+            (".roo/rules.md", "starts with '.'"),
+            ("--lua-filter=evil.md", "the file name must not"),
+        ] {
+            let path = format!("out/repo/documents/{name}");
+            assert_err_contains(tmp.write(&path, "pwned"), expected, name);
+            assert!(!tmp.join(&path).exists(), "{name}");
+            tmp.create(&path, "original");
+            assert_err_contains(tmp.edit(&path, "original", "pwned"), expected, name);
+            assert_eq!(tmp.contents(&path), "original", "{name}");
+        }
+    }
+
+    #[test]
+    fn write_and_edit_err_for_ci_git_and_agent_configuration() {
+        let tmp = TestDirs::with_in_and_out();
+        for path in [
+            "out/repo/.gitlab-ci.yml",
+            "out/repo/.github/workflows/ci.yml",
+            "out/repo/documents/.gitattributes",
+            "out/repo/documents/.gitignore",
+            "out/repo/docs/CODEOWNERS",
+            "out/repo/Jenkinsfile",
+            "out/repo/AGENTS.md",
+            "out/repo/documents/CLAUDE.md",
+        ] {
+            tmp.create(path, "original");
+            let expected = "is CI, git or agent configuration";
+            assert_err_contains(tmp.write(path, "pwned"), expected, path);
+            assert_err_contains(tmp.edit(path, "original", "pwned"), expected, path);
+            assert_eq!(tmp.contents(path), "original", "{path}");
+        }
+        fs::remove_file(tmp.join("out/repo/.gitlab-ci.yml")).expect("to remove the file");
+        assert!(tmp.write("out/repo/.gitlab-ci.yml", "pwned").is_err());
+        assert!(!tmp.join("out/repo/.gitlab-ci.yml").exists());
+    }
+
+    #[test]
+    fn write_ok_when_the_repo_is_called_like_ci_configuration() {
+        let mut tmp = TestDirs::with_in_and_out();
+        fs::create_dir(tmp.join("out/.github")).expect("to create the repo");
+        tmp.writable = writable(vec![tmp.join("out/.github")], None);
+
+        tmp.write("out/.github/profile.md", "hello")
+            .expect("write to succeed");
+    }
+
+    #[test]
+    fn write_err_next_to_the_clone_and_for_hidden_files_without_writable_paths() {
+        let mut tmp = TestDirs::with_in_and_out();
+        fs::create_dir(tmp.join("out/repo")).expect("to create the repo");
+        // what git::resolve_writable_paths returns without writable_paths
+        tmp.writable = writable(vec![tmp.join("out/repo")], None);
+
+        for (path, expected) in [
+            ("out/CLAUDE.md", "at or below 'out/repo'"),
+            ("out/.mcp.json", "at or below 'out/repo'"),
+            ("out/a.md", "at or below 'out/repo'"),
+            ("out/repo/CLAUDE.md", "agent configuration"),
+            ("out/repo/.unknown-tool.json", "starts with '.'"),
+        ] {
+            assert_err_contains(tmp.write(path, "pwned"), expected, path);
+            assert!(!tmp.join(path).exists(), "{path}");
+        }
+        tmp.write("out/repo/any type.txt", "hello")
+            .expect("other files to be ok");
+    }
+
     // list
 
     #[test]
@@ -2660,24 +2831,24 @@ mod tests {
     }
 
     #[test]
-    fn read_write_and_edit_ok_with_names_that_only_start_with_git() {
+    fn read_ok_but_write_and_edit_err_with_names_that_only_start_with_git() {
         let tmp = TestDirs::new();
         create_repo(&tmp);
-        fs::create_dir(tmp.join("repo/.github")).expect("to create repo/.github");
 
+        // they can't be changed, but unlike .git they are evidence, so they can be read
         for path in [
             "repo/.gitignore",
             "repo/.github/ci.yml",
             "repo/sub/.git-blame",
         ] {
-            tmp.write(path, "hello")
-                .unwrap_or_else(|e| panic!("writing '{path}' to succeed: {e}"));
-            tmp.edit(path, "hello", "edited")
-                .unwrap_or_else(|e| panic!("editing '{path}' to succeed: {e}"));
+            tmp.create(path, "original");
+            let expected = "is CI, git or agent configuration";
+            assert_err_contains(tmp.write(path, "pwned"), expected, path);
+            assert_err_contains(tmp.edit(path, "original", "pwned"), expected, path);
             assert_eq!(
                 tmp.read(path)
                     .unwrap_or_else(|e| panic!("reading '{path}' to succeed: {e}")),
-                "edited"
+                "original"
             );
         }
     }
@@ -2694,6 +2865,7 @@ mod tests {
         let sandbox = Sandbox {
             in_dir: root.join("in"),
             out_dir: root.join("out"),
+            writable: writable(vec![root.join("out")], None),
             root,
         };
 
