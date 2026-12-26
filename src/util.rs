@@ -1,6 +1,7 @@
 use std::fs::create_dir_all;
 use std::fs::remove_dir_all;
 use std::io;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -11,6 +12,46 @@ pub(crate) struct Sandbox {
     pub(crate) root: PathBuf,
     pub(crate) in_dir: PathBuf,
     pub(crate) out_dir: PathBuf,
+    /// absolute paths, the model may only change files at or below one of them
+    pub(crate) writable: Vec<PathBuf>,
+}
+
+// files that CI systems run or that change how git treats other files (.gitattributes can hide a
+// file from the diff a reviewer sees). the model must not change them, even in a writable path.
+// this list can't be complete: a pipeline may also run any script or include any file, only
+// writable_paths protects those
+const PROTECTED_NAMES: &[&str] = &[
+    ".github",
+    ".gitlab",
+    ".gitlab-ci.yml",
+    ".circleci",
+    ".buildkite",
+    ".travis.yml",
+    ".drone.yml",
+    ".woodpecker",
+    ".woodpecker.yml",
+    "azure-pipelines.yml",
+    "Jenkinsfile",
+    ".gitattributes",
+    ".gitmodules",
+];
+// GitLab's convention for included files, e.g. docs.gitlab-ci.yml
+const PROTECTED_SUFFIX: &str = ".gitlab-ci.yml";
+
+/// The first component of `path` (relative to its repository) that is CI or git configuration.
+pub(crate) fn protected_component(path: &Path) -> Option<String> {
+    path.components().find_map(|component| {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        // ignoring case, because on a case-insensitive file system it is the same file
+        let name = name.to_string_lossy();
+        let is_protected = PROTECTED_NAMES
+            .iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+            || name.to_ascii_lowercase().ends_with(PROTECTED_SUFFIX);
+        is_protected.then(|| name.into_owned())
+    })
 }
 
 fn ignore_if_not_found_or_err(e: io::Error) -> anyhow::Result<()> {
@@ -47,6 +88,7 @@ pub(crate) fn prepare_sandbox(
     Ok(Sandbox {
         root,
         in_dir,
+        writable: vec![out_dir.clone()],
         out_dir,
     })
 }
@@ -59,6 +101,27 @@ mod tests {
 
     const IN: &str = "foo";
     const OUT: &str = "bar";
+
+    #[test]
+    fn protected_component_ok() {
+        for (path, expected) in [
+            (".gitlab-ci.yml", Some(".gitlab-ci.yml")),
+            (".github/workflows/ci.yml", Some(".github")),
+            ("documents/.GitHub/x.md", Some(".GitHub")),
+            ("documents/docs.gitlab-ci.yml", Some("docs.gitlab-ci.yml")),
+            ("jenkinsfile", Some("jenkinsfile")),
+            ("documents/.gitattributes", Some(".gitattributes")),
+            ("documents/test-concept/01.md", None),
+            ("documents/github/jenkinsfile.md", None),
+            (".gitignore", None),
+        ] {
+            assert_eq!(
+                protected_component(Path::new(path)).as_deref(),
+                expected,
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn prepare_sandbox_ok() {

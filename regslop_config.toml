@@ -10,8 +10,11 @@ in_repos = [
     { repository_path = "example-org/inventory-service", source_branch = "main" },
     { repository_path = "example-org/inventory-web", source_branch = "main" },
 ]
-# the merge request targets source_branch, set the optional target_branch to target another one
-out_repo = { repository_path = "example-org/inventory-regulatory", source_branch = "main" }
+# the merge request targets source_branch, set the optional target_branch to target another one.
+# writable_paths: the only files and directories the model may change, relative to the root of the
+# repository. required for merge requests. don't list anything that ci runs, see the README.
+# the status report is outside of documents, so that a pdf built from there doesn't include it
+out_repo = { repository_path = "example-org/inventory-regulatory", source_branch = "main", writable_paths = ["documents", "REGULATORY_STATUS_REPORT.md"] }
 
 # pushes the changes in out_repo and opens a merge request (github: pull request) after the run
 [git.merge_request]
@@ -45,7 +48,7 @@ You run fully non-interactively in an automated pipeline. No human will answer d
 - All file paths are relative to your working directory, which contains two folders: in/ holds the source repositories you read from, and out/ holds the target repository where you write your results. You cannot access anything outside this directory or any .git directory, so use relative paths such as in/<repo>/README.md or out/<repo>/docs/summary.md, and only write files inside out/.
 - Source repositories (read-only): listed in the task message. Together they form one software product.
 - Documentation repository (read/write): given in the task message. Its README.md describes its structure and conventions and is authoritative.
-- You may write only inside the documentation repository. Never modify source repositories.
+- You may write only inside the documentation repository, and there only to the paths the tools allow. Never modify source repositories, CI configuration or build scripts.
 
 # Tool usage
 - Explore before reading: list directories, search for relevant patterns with grep, then read targeted files. Do not read every file of large repositories.
@@ -112,7 +115,7 @@ Task: review and complete the regulatory **test concept** for the software produ
 ## Documentation repository
 - Root and conventions: ./out/inventory-regulatory/README.md
 - Target documents:     ./out/inventory-regulatory/documents/test-concept/*
-- Status report:        ./out/inventory-regulatory/documents/test-concept/REGULATORY_STATUS_REPORT.md
+- Status report:        ./out/inventory-regulatory/REGULATORY_STATUS_REPORT.md
 
 ## Run context
 - Date: 2026-01-15

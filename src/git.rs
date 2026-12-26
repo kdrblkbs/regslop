@@ -1,9 +1,13 @@
+use std::path::Component;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::Context;
 use base64::prelude::*;
 use serde::Deserialize;
+
+use crate::util::protected_component;
 
 const COMMIT_NAME: &str = "regslop";
 const COMMIT_EMAIL: &str = "regslop@localhost";
@@ -52,6 +56,46 @@ pub(crate) struct OutRepository {
     pub(crate) source_branch: Option<String>,
     /// branch the merge request targets, defaults to the branch that was cloned
     pub(crate) target_branch: Option<String>,
+    /// files and directories the model may change, relative to the root of the repository.
+    /// required for merge requests, everything except CI and git configuration without it
+    pub(crate) writable_paths: Option<Vec<String>>,
+}
+
+impl OutRepository {
+    /// `writable_paths`, validated and without trailing slashes
+    fn writable_paths(&self) -> anyhow::Result<Option<Vec<PathBuf>>> {
+        let Some(paths) = &self.writable_paths else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            !paths.is_empty(),
+            "writable_paths of out_repo is empty, the model could not write anything"
+        );
+        paths
+            .iter()
+            .map(|path| parse_writable_path(path))
+            .collect::<anyhow::Result<_>>()
+            .map(Some)
+    }
+}
+
+fn parse_writable_path(path: &str) -> anyhow::Result<PathBuf> {
+    let parsed: PathBuf = Path::new(path).components().collect();
+    let is_below_root = parsed
+        .components()
+        .all(|c| matches!(c, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")));
+    anyhow::ensure!(
+        is_below_root && !path.trim().is_empty(),
+        "invalid writable_paths entry {path:?}: expected a file or directory relative to the root \
+         of out_repo, e.g. \"documents\""
+    );
+    if let Some(name) = protected_component(&parsed) {
+        anyhow::bail!(
+            "invalid writable_paths entry {path:?}: {name:?} is CI or git configuration, which the \
+             model can never change"
+        );
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +137,7 @@ impl GitConfig {
     /// is wiped and before anything is cloned
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         validate_repository_path(&self.out_repo.repository_path)?;
+        self.out_repo.writable_paths()?;
         // lowercase, so names that only differ in case also clash on case-insensitive filesystems
         let mut seen: Vec<(String, &str)> = Vec::new();
         for repo in &self.in_repos {
@@ -132,6 +177,11 @@ impl GitConfig {
              name like regslop/update- consisting of ascii letters, digits, '-', '_', '.' and '/'"
         );
         anyhow::ensure!(!title.trim().is_empty(), "the merge_request title is empty");
+        anyhow::ensure!(
+            self.out_repo.writable_paths.is_some(),
+            "merge requests need writable_paths in out_repo, e.g. writable_paths = [\"documents\"]. \
+             the changes are pushed without review, so list only paths that CI doesn't run"
+        );
         Ok(())
     }
 }
@@ -322,18 +372,81 @@ pub(crate) struct Pushed {
     pub(crate) changed_files: usize,
 }
 
-/// Checks that the clone of `out_repo` below `out_dir` has a branch the merge request can target.
+/// Checks that the clone of `out_repo` below `out_dir` has a branch the merge request can target
+/// and that git accepts changes in `writable_paths`.
 /// Meant to be called before the paid model run, whose results would otherwise be lost.
-pub(crate) fn check_target_branch(config: &GitConfig, out_dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn check_publish(config: &GitConfig, out_dir: &Path) -> anyhow::Result<()> {
     let out_repo = &config.out_repo;
     let repo_dir = out_dir.join(default_local_name(&out_repo.repository_path));
     // no credentials needed, this only looks at the local clone
     resolve_target_branch(&repo_dir, out_repo.target_branch.as_deref(), &[])?;
+    if let Some(paths) = out_repo.writable_paths()? {
+        // fails if .gitignore of out_repo matches one of them, also if the file doesn't exist yet
+        add(&repo_dir, &paths, &["--dry-run", "--ignore-missing"], &[])
+            .context("git can't add changes in writable_paths of out_repo")?;
+    }
     Ok(())
 }
 
-/// Commits everything that changed in the clone of `out_repo` below `out_dir` and pushes it to
-/// a new branch. `None` if nothing changed.
+/// The absolute paths the model may change in the clone of `out_repo` below `out_dir`, which has to
+/// be canonical. Fails if one doesn't exist, before the paid model run, unless it looks like a file
+/// the model can create.
+pub(crate) fn resolve_writable_paths(
+    config: &GitConfig,
+    out_dir: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let out_repo = &config.out_repo;
+    let Some(paths) = out_repo.writable_paths()? else {
+        return Ok(vec![out_dir.to_path_buf()]);
+    };
+    let repo_dir = out_dir.join(default_local_name(&out_repo.repository_path));
+    paths
+        .iter()
+        .map(|path| {
+            let expected = repo_dir.join(path);
+            let resolved = if is_new_file(&expected) {
+                // the parent has to exist, the tools don't create directories
+                resolve_parent(&expected)
+            } else {
+                expected.canonicalize()
+            }
+            .with_context(|| {
+                format!(
+                    "can't find the writable_paths entry {path:?} in out_repo. only a file with an \
+                     extension, in a directory that exists, may be missing"
+                )
+            })?;
+            // the tools compare resolved paths, so nothing below a symlink would be writable
+            anyhow::ensure!(
+                resolved == expected,
+                "the writable_paths entry {path:?} is or contains a symlink, use the path it \
+                 points to"
+            );
+            Ok(resolved)
+        })
+        .collect()
+}
+
+/// Whether nothing exists at `path` and its name has an extension, e.g. a report the first run
+/// creates. A missing name without one is more likely a mistyped directory.
+fn is_new_file(path: &Path) -> bool {
+    // not Path::exists, that is also false for a dangling symlink
+    let is_missing = path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    is_missing && path.extension().is_some()
+}
+
+/// `path` with its parent directory resolved, for a file that doesn't exist yet
+fn resolve_parent(path: &Path) -> std::io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    Ok(parent.canonicalize()?.join(name))
+}
+
+/// Commits what changed in the `writable_paths` of the clone of `out_repo` below `out_dir` and
+/// pushes it to a new branch. `None` if nothing changed.
 pub(crate) fn commit_and_push(
     config: &GitConfig,
     out_dir: &Path,
@@ -341,9 +454,13 @@ pub(crate) fn commit_and_push(
     let out_repo = &config.out_repo;
     let repo_url = build_repo_url(&config.base_url, &out_repo.repository_path)?;
     let auth_env = auth_envs(config.provider, &config.base_url, &config.token)?;
+    let writable_paths = out_repo
+        .writable_paths()?
+        .context("writable_paths of out_repo is not set")?;
     commit_and_push_to(
         &out_dir.join(default_local_name(&out_repo.repository_path)),
         &repo_url,
+        &writable_paths,
         out_repo.target_branch.as_deref(),
         &config.merge_request.branch_prefix,
         &auth_env,
@@ -353,17 +470,13 @@ pub(crate) fn commit_and_push(
 fn commit_and_push_to(
     repo_dir: &Path,
     repo_url: &str,
+    writable_paths: &[PathBuf],
     target_branch: Option<&str>,
     branch_prefix: &str,
     envs: &[(&'static str, String)],
 ) -> anyhow::Result<Option<Pushed>> {
-    run_git(repo_dir, &["add", "--all"], envs.to_vec())?;
-    let changed = run_git(
-        repo_dir,
-        &["diff", "--cached", "--name-only"],
-        envs.to_vec(),
-    )?;
-    if changed.is_empty() {
+    let changed_files = stage(repo_dir, writable_paths, envs)?;
+    if changed_files == 0 {
         return Ok(None);
     }
 
@@ -391,8 +504,66 @@ fn commit_and_push_to(
     Ok(Some(Pushed {
         branch,
         target_branch,
-        changed_files: changed.lines().count(),
+        changed_files,
     }))
+}
+
+fn add(
+    repo_dir: &Path,
+    writable_paths: &[PathBuf],
+    options: &[&str],
+    envs: &[(&'static str, String)],
+) -> anyhow::Result<()> {
+    let mut args = vec!["add", "--all"];
+    args.extend(options);
+    args.push("--");
+    for path in writable_paths {
+        args.push(path.to_str().context("writable path is not UTF-8")?);
+    }
+    let mut envs = envs.to_vec();
+    // a * or a leading : in a path has no special meaning
+    envs.push(("GIT_LITERAL_PATHSPECS", "1".to_string()));
+    run_git(repo_dir, &args, envs)?;
+    Ok(())
+}
+
+/// Stages the changes in `writable_paths` and returns the number of changed files.
+///
+/// The model's tools can't write anywhere else, but the push is what makes a change dangerous, so
+/// this doesn't rely on them.
+fn stage(
+    repo_dir: &Path,
+    writable_paths: &[PathBuf],
+    envs: &[(&'static str, String)],
+) -> anyhow::Result<usize> {
+    // git add fails for a file the model could have created but didn't
+    let existing: Vec<PathBuf> = writable_paths
+        .iter()
+        .filter(|path| repo_dir.join(path).symlink_metadata().is_ok())
+        .cloned()
+        .collect();
+    // without any path, git add --all would stage the whole repository
+    if !existing.is_empty() {
+        add(repo_dir, &existing, &[], envs)?;
+    }
+
+    // --no-renames, a rename would only show the new name. -z, so no name is quoted
+    let staged = run_git(
+        repo_dir,
+        &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+        envs.to_vec(),
+    )?;
+    let staged: Vec<&str> = staged.split('\0').filter(|name| !name.is_empty()).collect();
+    for name in &staged {
+        let path = Path::new(name);
+        anyhow::ensure!(
+            protected_component(path).is_none()
+                && writable_paths.iter().any(|dir| path.starts_with(dir)),
+            "refusing to push a change of {name:?}, it is CI or git configuration or not in \
+             writable_paths"
+        );
+    }
+    Ok(staged.len())
 }
 
 /// commit time of HEAD in UTC, e.g. 20260131-235959
@@ -970,6 +1141,7 @@ mod tests {
                     repository_path: path.to_string(),
                     source_branch: None,
                     target_branch: None,
+                    writable_paths: None,
                 },
                 merge_request: MergeRequestConfig::default(),
             };
@@ -1145,9 +1317,10 @@ mod tests {
     #[test]
     fn merge_request_validate_ok() {
         for (out_repo, merge_request) in [
-            ("", "enabled = true"),
+            ("writable_paths = [\"documents\"]", "enabled = true"),
             (
-                "source_branch = \"main\"\ntarget_branch = \"develop\"",
+                "source_branch = \"main\"\ntarget_branch = \"develop\"\n\
+                 writable_paths = [\"documents/\", \"docs/Prüfung 1/REPORT.md\"]",
                 "enabled = true\nbranch_prefix = \"docs/test-concept_1.x/\"",
             ),
             // not checked while disabled
@@ -1175,11 +1348,83 @@ mod tests {
             "title = \" \"",
         ] {
             let toml = format!("[merge_request]\nenabled = true\n{merge_request}");
-            let config = config_with_merge_request("", &toml).expect("config to deserialize");
+            let config = config_with_merge_request("writable_paths = [\"documents\"]", &toml)
+                .expect("config to deserialize");
             assert!(
                 config.validate().is_err(),
                 "{merge_request} must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn merge_request_validate_err_without_writable_paths() {
+        let config = config_with_merge_request("", "[merge_request]\nenabled = true")
+            .expect("config to deserialize");
+
+        let err = config
+            .validate()
+            .expect_err("writable_paths to be required");
+
+        assert!(err.to_string().contains("need writable_paths"), "{err}");
+    }
+
+    #[test]
+    fn writable_paths_validate_err_when_invalid() {
+        for paths in [
+            "[]",
+            "[\"\"]",
+            "[\" \"]",
+            "[\".\"]",
+            "[\"/documents\"]",
+            "[\"../other\"]",
+            "[\"documents/../ci\"]",
+            "[\"documents\", \".git\"]",
+            "[\"documents/.GIT/hooks\"]",
+            "[\".github\"]",
+            "[\".gitlab-ci.yml\"]",
+        ] {
+            // also without merge requests
+            let config = config_with_merge_request(&format!("writable_paths = {paths}"), "")
+                .expect("config to deserialize");
+            assert!(config.validate().is_err(), "{paths} must be rejected");
+        }
+    }
+
+    #[test]
+    fn resolve_writable_paths_ok_and_err() {
+        let tmp = tempfile::tempdir().expect("to create a temp dir");
+        let out_dir = tmp.path().canonicalize().expect("canonical temp dir");
+        let repo = out_dir.join("docs");
+        std::fs::create_dir_all(repo.join("documents/concept")).expect("to create the dirs");
+        std::fs::create_dir(repo.join("ci")).expect("to create ci");
+        write(&repo, "REPORT.md", "");
+        std::os::unix::fs::symlink("ci", repo.join("link")).expect("to create the symlink");
+        let resolve = |out_repo: &str| {
+            let config = config_with_merge_request(out_repo, "").expect("config to deserialize");
+            resolve_writable_paths(&config, &out_dir)
+        };
+
+        assert_eq!(resolve("").expect("default"), [out_dir.as_path()]);
+        assert_eq!(
+            resolve("writable_paths = [\"documents/concept/\", \"REPORT.md\"]").expect("valid"),
+            [repo.join("documents/concept"), repo.join("REPORT.md")]
+        );
+        // a file may be created by the run
+        assert_eq!(
+            resolve("writable_paths = [\"NEW.md\", \"documents/NEW.md\"]").expect("new files"),
+            [repo.join("NEW.md"), repo.join("documents/NEW.md")]
+        );
+        std::os::unix::fs::symlink("nowhere", repo.join("dangling.md")).expect("to create it");
+        for (path, expected) in [
+            ("missing", "can't find"),
+            ("missing/NEW.md", "can't find"),
+            ("dangling.md", "can't find"),
+            ("link", "symlink"),
+            ("link/NEW.md", "symlink"),
+        ] {
+            let err = resolve(&format!("writable_paths = [\"{path}\"]")).expect_err(path);
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
         }
     }
 
@@ -1196,12 +1441,15 @@ mod tests {
     fn push(
         source: &Path,
         clone: &Path,
+        writable_paths: &[&str],
         target_branch: Option<&str>,
     ) -> anyhow::Result<Option<Pushed>> {
+        let writable_paths: Vec<PathBuf> = writable_paths.iter().map(PathBuf::from).collect();
         let source = source.to_str().expect("temp path to be valid UTF-8");
         commit_and_push_to(
             clone,
             source,
+            &writable_paths,
             target_branch,
             BRANCH_PREFIX,
             &isolated_envs(),
@@ -1217,8 +1465,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("to create a temp dir");
         let source = bare_repo_with_branches(dir.path());
         let seed = dir.path().join("seed");
-        write(&seed, "edited.md", "old");
-        write(&seed, "deleted.md", "old");
+        std::fs::create_dir(seed.join("documents")).expect("to create documents");
+        write(&seed, "documents/edited.md", "old");
+        write(&seed, "documents/deleted.md", "old");
         git_ok(&seed, &["add", "--all"]);
         git_ok(
             &seed,
@@ -1235,11 +1484,14 @@ mod tests {
         git_ok(&seed, &["push", "origin", "HEAD:refs/heads/main"]);
         let main_before = git_ok(&source, &["rev-parse", "main"]);
         let clone = clone_for_push(&source, dir.path(), "main");
-        write(&clone, "new.md", "new");
-        write(&clone, "edited.md", "new");
-        std::fs::remove_file(clone.join("deleted.md")).expect("to delete the file");
+        write(&clone, "documents/new.md", "new");
+        write(&clone, "documents/edited.md", "new");
+        std::fs::remove_file(clone.join("documents/deleted.md")).expect("to delete the file");
+        // the tools refuse to write these, but they must not be pushed in any case
+        write(&clone, "Makefile", "pwned");
+        write(&clone, ".gitlab-ci.yml", "pwned");
 
-        let pushed = push(&source, &clone, None)
+        let pushed = push(&source, &clone, &["documents"], None)
             .expect("push to succeed")
             .expect("changes to be pushed");
 
@@ -1251,7 +1503,7 @@ mod tests {
         assert_eq!(shape, "00000000-000000", "{branch}");
         assert_eq!(
             git_ok(&source, &["diff", "--name-status", "main", branch]),
-            "D\tdeleted.md\nM\tedited.md\nA\tnew.md"
+            "D\tdocuments/deleted.md\nM\tdocuments/edited.md\nA\tdocuments/new.md"
         );
         assert_eq!(
             git_ok(&source, &["log", "-1", "--format=%an %ae %cn", branch]),
@@ -1266,12 +1518,119 @@ mod tests {
         let source = bare_repo_with_branches(dir.path());
         let clone = clone_for_push(&source, dir.path(), "main");
 
+        std::fs::create_dir(clone.join("documents")).expect("to create documents");
+        // not in a writable path, so it doesn't count
+        write(&clone, "Makefile", "pwned");
         let refs_before = git_ok(&source, &["show-ref"]);
 
-        let pushed = push(&source, &clone, None).expect("no error");
+        let pushed = push(&source, &clone, &["documents"], None).expect("no error");
 
         assert_eq!(pushed, None);
         assert_eq!(git_ok(&source, &["show-ref"]), refs_before);
+    }
+
+    #[test]
+    fn commit_and_push_err_for_ci_configuration_in_a_writable_path() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(dir.path());
+        let clone = clone_for_push(&source, dir.path(), "main");
+        std::fs::create_dir(clone.join("documents")).expect("to create documents");
+        write(&clone, "documents/ok.md", "new");
+        write(&clone, "documents/x.gitlab-ci.yml", "pwned");
+        let refs_before = git_ok(&source, &["show-ref"]);
+
+        let err = push(&source, &clone, &["documents"], None).expect_err("push to be refused");
+
+        assert!(err.to_string().contains("refusing to push"), "{err}");
+        assert_eq!(git_ok(&source, &["show-ref"]), refs_before);
+    }
+
+    #[test]
+    fn check_publish_err_when_writable_path_is_ignored() {
+        let out_dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(out_dir.path());
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+        git_ok(out_dir.path(), &["clone", source, "docs"]);
+        let clone = out_dir.path().join("docs");
+        std::fs::create_dir(clone.join("documents")).expect("to create documents");
+        write(&clone, "documents/a.md", "tracked");
+        git_ok(&clone, &["add", "documents/a.md"]);
+        let config = config_with_merge_request("writable_paths = [\"documents\"]", "")
+            .expect("config to deserialize");
+        check_publish(&config, out_dir.path()).expect("not ignored yet");
+
+        write(&clone, ".gitignore", "documents/");
+
+        let err = check_publish(&config, out_dir.path()).expect_err("ignored path to be refused");
+        assert!(format!("{err:#}").contains("ignored"), "{err:#}");
+    }
+
+    #[test]
+    fn check_publish_ok_when_file_is_missing_and_err_when_it_is_ignored() {
+        let out_dir = tempfile::tempdir().expect("to create a temp dir");
+        let source = bare_repo_with_branches(out_dir.path());
+        let source = source.to_str().expect("temp path to be valid UTF-8");
+        git_ok(out_dir.path(), &["clone", source, "docs"]);
+        let config = config_with_merge_request("writable_paths = [\"REPORT.md\"]", "")
+            .expect("config to deserialize");
+        check_publish(&config, out_dir.path()).expect("missing file to be ok");
+
+        write(&out_dir.path().join("docs"), ".gitignore", "REPORT.md");
+
+        let err = check_publish(&config, out_dir.path()).expect_err("ignored file to be refused");
+        assert!(format!("{err:#}").contains("ignored"), "{err:#}");
+    }
+
+    #[test]
+    fn stage_ok_with_and_without_the_new_file() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        git_ok(dir.path(), &["init"]);
+        std::fs::create_dir(dir.path().join("documents")).expect("to create documents");
+        write(dir.path(), "documents/a.md", "new");
+        // must not be staged, not even if none of the writable paths exist
+        write(dir.path(), "Makefile", "pwned");
+        let stage = |paths: &[&str]| {
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            stage(dir.path(), &paths, &isolated_envs()).expect("to stage")
+        };
+
+        assert_eq!(stage(&["REPORT.md"]), 0);
+        assert_eq!(stage(&["documents", "REPORT.md"]), 1);
+        write(dir.path(), "REPORT.md", "new");
+        assert_eq!(stage(&["documents", "REPORT.md"]), 2);
+    }
+
+    #[test]
+    fn stage_err_for_changes_staged_outside_of_writable_paths() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        git_ok(dir.path(), &["init"]);
+        std::fs::create_dir(dir.path().join("documents")).expect("to create documents");
+        write(dir.path(), "documents/ok.md", "new");
+        write(dir.path(), "build ä.sh", "pwned");
+        git_ok(dir.path(), &["add", "build ä.sh"]);
+
+        let err = stage(dir.path(), &["documents".into()], &isolated_envs())
+            .expect_err("staged file to be refused");
+
+        assert!(err.to_string().contains("build ä.sh"), "{err}");
+    }
+
+    #[test]
+    fn stage_ok_takes_writable_paths_literally() {
+        let dir = tempfile::tempdir().expect("to create a temp dir");
+        git_ok(dir.path(), &["init"]);
+        for name in ["a*", "ab"] {
+            std::fs::create_dir(dir.path().join(name)).expect("to create the dir");
+            write(dir.path(), &format!("{name}/x.md"), "new");
+        }
+
+        let staged = stage(dir.path(), &["a*".into()], &isolated_envs()).expect("to stage");
+
+        assert_eq!(staged, 1);
+        assert_eq!(
+            git_ok(dir.path(), &["diff", "--cached", "--name-only"]),
+            "a*/x.md"
+        );
     }
 
     #[test]
@@ -1317,10 +1676,10 @@ mod tests {
         let clone = clone_for_push(&source, dir.path(), "v1");
         write(&clone, "new.md", "new");
 
-        let err = push(&source, &clone, None).expect_err("target to be required");
+        let err = push(&source, &clone, &["new.md"], None).expect_err("target to be required");
         assert!(err.to_string().contains("set target_branch"), "{err}");
 
-        let pushed = push(&source, &clone, Some("develop"))
+        let pushed = push(&source, &clone, &["new.md"], Some("develop"))
             .expect("push to succeed")
             .expect("changes to be pushed");
         assert_eq!(pushed.target_branch, "develop");
@@ -1334,7 +1693,7 @@ mod tests {
         let clone = clone_for_push(&source, dir.path(), "main");
         write(&clone, "new.md", "new");
 
-        let err = push(&source, &clone, Some("missing")).expect_err("push to fail");
+        let err = push(&source, &clone, &["new.md"], Some("missing")).expect_err("push to fail");
 
         assert!(
             err.to_string()
@@ -1345,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn check_target_branch_ok_and_err() {
+    fn check_publish_ok_and_err() {
         let dir = tempfile::tempdir().expect("to create a temp dir");
         let source = bare_repo_with_branches(dir.path());
         git_ok(&source, &["tag", "v1", "main"]);
@@ -1370,7 +1729,7 @@ mod tests {
             let config = config_with_merge_request(&out_repo, "[merge_request]\nenabled = true")
                 .expect("valid config");
 
-            let result = check_target_branch(&config, out_dir.path());
+            let result = check_publish(&config, out_dir.path());
 
             match expected_err {
                 None => result.expect("target branch to be accepted"),
