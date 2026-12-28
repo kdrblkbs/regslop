@@ -7,8 +7,7 @@ base_url = "https://github.com"
 # each repo is cloned into in/<last segment of repository_path>. set the optional local_name to
 # choose another folder name, needed when two entries would end up in the same folder
 in_repos = [
-    { repository_path = "example-org/inventory-service", source_branch = "main" },
-    { repository_path = "example-org/inventory-web", source_branch = "main" },
+    { repository_path = "kdrblkbs/calculator-service", source_branch = "main" },
 ]
 # the merge request targets source_branch, set the optional target_branch to target another one.
 # writable_paths: the only files and directories the model may change, relative to the root of the
@@ -17,7 +16,7 @@ in_repos = [
 # others. new files can't have spaces in their names. list a single file of another type by its path,
 # e.g. "documents/metadata.yml"
 # the status report is outside of documents, so that a pdf built from there doesn't include it
-out_repo = { repository_path = "example-org/inventory-regulatory", source_branch = "main", writable_paths = ["documents", "REGULATORY_STATUS_REPORT.md"] }
+out_repo = { repository_path = "kdrblkbs/calculator-service-regulatory", source_branch = "main", writable_paths = ["documents", "REGULATORY_STATUS_REPORT.md"] }
 
 # pushes the changes in out_repo and opens a merge request (github: pull request) after the run
 [git.merge_request]
@@ -112,16 +111,15 @@ task_prompt = '''
 Task: review and complete the regulatory **test concept** for the software product below.
 
 ## Source repositories (read-only, together one product)
-- everything in ./in/inventory-service
-- everything in ./in/inventory-web
+- everything in ./in/calculator-service
 
 ## Documentation repository
-- Root and conventions: ./out/inventory-regulatory/README.md
-- Target documents:     ./out/inventory-regulatory/documents/test-concept/*
-- Status report:        ./out/inventory-regulatory/REGULATORY_STATUS_REPORT.md
+- Root and conventions: ./out/calculator-service-regulatory/README.md
+- Target documents:     ./out/calculator-service-regulatory/documents/test-concept/*
+- Status report:        ./out/calculator-service-regulatory/REGULATORY_STATUS_REPORT.md
 
 ## Run context
-- Date: 2026-01-15
+- Date: 2026-12-27
 - Product name / version: determine from the repositories
 
 ## What matters for this document type

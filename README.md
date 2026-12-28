@@ -1,36 +1,91 @@
 # regslop
 
-regulatory slop generator
+**reg**ulatory **slop** generator
 
-This project implements a rather simple agentic loop to automate regulatory work. And of course it produces high-quality, pristine documents, not just slop.
+regslop keeps the regulatory documentation of a software product up to date. It gives an LLM read access to your source code and to the repository with your documents, lets it fill in and correct them, and can open a pull request with the result. It is a single command line program, made to run unattended, e.g. in CI.
 
-## Why?
+And of course it produces high-quality, pristine documents, not just slop.
 
-Well, you might ask: "WTF is wrong with you? Why don't you just use an existing harness? There are plenty to choose from."
+## Why regslop?
 
-First of all, I wrote this on holiday, and I don't need to justify how I spend my free time. Sure, I could be out there in a foreign country, wandering through old towns, eating great food, watching the sunset by the sea. Or I could stay inside my Airbnb and write Rust. Honestly, it's a no-brainer, right?
+If you build software in a regulated field, you know the deal: test concepts, operations concepts, architecture documents. Someone has to write them, and they are outdated again as soon as the code changes. Most of what belongs in them is already in your repositories. It just has to be found, written down and kept up to date, and nobody volunteers.
 
-But to be fair, and to get back to your question: I asked myself the same thing, and it was explained to me that the agent could break out (this is meant to run in CI, if you dare). That's plausible. Likely, even. And once it breaks out, it'll probably become Skynet and so on...
+You can of course do that yourself with a coding agent: open a session, explain the task, watch it work, open the pull request, and do it all again after the next release. You can also automate a general-purpose agent, or buy a whole compliance platform.
 
-By the way, that's why I'm always nice and friendly to AI.
+regslop is the small, lazy route. It does just this one job: you write the task down once in a config file and let it run, e.g. in CI. The model gets no shell and can only change the files you allow. What's left for you is to review the pull request. That part you can't skip, sorry.
 
-That should answer all questions. :)
+## How it works
 
-## Running with Docker
+1. **Clone.** regslop clones the repositories of your product (`in_repos`) and the one with your regulatory documents (`out_repo`) into a local sandbox.
+2. **Write.** The model works through your task prompt. Its only tools list, search, read, write and edit files in the sandbox. It can't run commands or access the network, and it can only change files in `out_repo`.
+3. **Publish (optional).** regslop commits the changes, pushes them to a new branch and opens a draft pull request, or a merge request on GitLab.
 
-### Build the image
+A human then reviews the result. regslop doesn't replace that step: the model makes mistakes, and nobody else checks what it wrote.
+
+## What you need
+
+- **Docker** on an x86-64 machine. Or build regslop yourself on Linux with Rust 1.91 or newer, then you also need `git`.
+- **Repositories on GitHub or GitLab**: one or more with source code, and one with the documents to maintain, ideally with templates that say what belongs in each chapter.
+- **A git token** that can read all of them. To open pull requests, it also needs [write access](#token-permissions) to the documentation repository.
+- **An Amazon Bedrock API key** and access to a model that supports tool use. Other LLM providers are not supported yet.
+
+## Quick start
+
+The [default config](regslop_config.toml) works on two public demo repositories: [calculator-service](https://github.com/kdrblkbs/calculator-service), a small Go service, and [calculator-service-regulatory](https://github.com/kdrblkbs/calculator-service-regulatory) with its regulatory documents. It doesn't push anything, the results stay on your machine.
 
 ```sh
-docker build -t regslop:dev .
+mkdir regslop-demo && cd regslop-demo
+curl -fsSLO https://raw.githubusercontent.com/kdrblkbs/regslop/main/regslop_config.toml
+
+export REGSLOP_GIT__TOKEN="..."     # any GitHub token, the demo repositories are public
+export REGSLOP_BEDROCK__TOKEN="..." # Amazon Bedrock API key
+
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -e REGSLOP_GIT__TOKEN -e REGSLOP_BEDROCK__TOKEN \
+  -v "$PWD:/work" \
+  kdrblkbs/regslop:0.7
 ```
 
-### Run the container
+Then look at what the model changed:
 
-regslop reads its config from `./regslop_config.toml` in its working directory and writes everything it produces into `./regslop_sandbox`, plus the transcript `./regslop_transcript.json` (see [Log and transcript](#log-and-transcript)). Inside the container, the working directory is `/work`. To use a different config file, pass its path with `-c`/`--config`.
+```sh
+cd regslop_sandbox/out/calculator-service-regulatory
+git add --intent-to-add . # so that the diff includes new files
+git diff
+```
 
-Adjust `regslop_config.toml` to your repositories and prompts. The two required tokens can be set either in the file (`token` in `[git]` and in `[bedrock]`) or as environment variables, see below.
+The complete conversation with the model is in `regslop_transcript.json`.
 
-**Source repository folders.** Each entry in `in_repos` is cloned into `regslop_sandbox/in/<name>`, where `<name>` is the last segment of `repository_path` (`example-org/inventory-service` goes to `in/inventory-service`). These are the paths your task prompt refers to. If two entries end up with the same name, e.g. `team-a/backend` and `team-b/backend`, or the same repository on two branches, set `local_name` on one of them; otherwise regslop refuses to start. Names are compared case-insensitively.
+> **Every run costs money.** The default model, Amazon Nova Lite, is cheap but weak: it can get stuck repeating failed edits until Bedrock throttles it. Use a stronger model for real documents, and lower `max_iterations` to limit what a run can cost.
+
+## Use it for your own product
+
+Change these values in `regslop_config.toml`:
+
+| Setting | What to set |
+|---|---|
+| `provider`, `base_url` in `[git]` | GitHub or GitLab, and the URL of your server |
+| `in_repos` | the repositories with your source code |
+| `out_repo` | the repository with your documents, and in `writable_paths` the files the model may change |
+| `model`, `base_url` in `[bedrock]` | the Bedrock model and region |
+| `task_prompt` | which documents to work on, where they are, and today's date |
+
+The `system_prompt` holds the general rules, e.g. never to invent facts and to mark missing information with placeholders. It should work for most products as it is.
+
+Every value can also be set as an environment variable, which is the best place for the tokens. See [Configuration](#configuration) for that and for all ways to run the container. Opening pull requests is off by default, see [Merge requests](#merge-requests).
+
+## Configuration
+
+regslop reads its config from `./regslop_config.toml` in its working directory. To use a different file, pass its path with `-c`/`--config`. The [default config](regslop_config.toml) explains every option in its comments and is a working example.
+
+It writes everything it produces into `./regslop_sandbox`, plus the transcript `./regslop_transcript.json` (see [Log and transcript](#log-and-transcript)).
+
+> **`./regslop_sandbox` is deleted and created again on every run.** Copy results you want to keep.
+
+### Source repository folders
+
+Each entry in `in_repos` is cloned into `regslop_sandbox/in/<name>`, where `<name>` is the last segment of `repository_path` (`example-org/inventory-service` goes to `in/inventory-service`). These are the paths your task prompt refers to. If two entries end up with the same name, e.g. `team-a/backend` and `team-b/backend`, or the same repository on two branches, set `local_name` on one of them; otherwise regslop refuses to start. Names are compared case-insensitively.
 
 ```toml
 in_repos = [
@@ -39,7 +94,9 @@ in_repos = [
 ]
 ```
 
-**Environment variables.** Every config value can also be set via an environment variable, which overrides the config file. The name is `REGSLOP_` followed by the TOML path in upper case, with `__` (two underscores) between table and key:
+### Environment variables
+
+Every config value can also be set via an environment variable, which overrides the config file. The name is `REGSLOP_` followed by the TOML path in upper case, with `__` (two underscores) between table and key:
 
 ```sh
 REGSLOP_GIT__TOKEN="..."           # [git] token, required
@@ -53,14 +110,20 @@ Lists such as `in_repos` can only be replaced as a whole, using TOML inline synt
 
 With Docker, pass them with `-e`, e.g. `-e REGSLOP_GIT__TOKEN`. Without a value, Docker takes the value from your shell.
 
-**Recommended: mount a working directory.** Put `regslop_config.toml` into a directory and mount that directory as `/work`. The sandbox with the results then ends up next to the config on your machine:
+### Docker
+
+Inside the container, the working directory is `/work`.
+
+#### Mount a working directory (recommended)
+
+Put `regslop_config.toml` into a directory and mount that directory as `/work`. The sandbox with the results then ends up next to the config on your machine:
 
 ```sh
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -e REGSLOP_GIT__TOKEN -e REGSLOP_BEDROCK__TOKEN \
   -v "$PWD:/work" \
-  regslop:dev
+  kdrblkbs/regslop:0.7
 # results:    ./regslop_sandbox/out/
 # transcript: ./regslop_transcript.json
 ```
@@ -69,28 +132,38 @@ docker run --rm \
 - `--user "$(id -u):$(id -g)"` runs the container as your user so it can write to that directory. The files it creates will be owned by you, not by root.
 - `--rm` deletes the container after it exits. Your files are safe because they live in the mounted directory.
 
-**Config only.** You can also mount just the config file, read-only. The sandbox then lives inside the container and is **deleted when the container exits**. The same goes for the transcript. This is only useful when regslop pushes its results by itself, see [Merge requests](#merge-requests):
+#### Mount only the config
+
+You can also mount just the config file, read-only. The sandbox then lives inside the container and is **deleted when the container exits**. The same goes for the transcript. This is only useful when regslop pushes its results by itself, see [Merge requests](#merge-requests):
 
 ```sh
 docker run --rm \
   -e REGSLOP_GIT__TOKEN -e REGSLOP_BEDROCK__TOKEN \
   -v "$PWD/regslop_config.toml:/work/regslop_config.toml:ro" \
-  regslop:dev
+  kdrblkbs/regslop:0.7
 ```
 
-**Custom config path.** Arguments after the image name are passed to regslop, so you can point it at a config somewhere else, e.g. a read-only secrets mount:
+#### Custom config path
+
+Arguments after the image name are passed to regslop, so you can point it at a config somewhere else, e.g. a read-only secrets mount:
 
 ```sh
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -v "$PWD:/work" \
   -v "$HOME/.config/regslop/prod.toml:/config/regslop.toml:ro" \
-  regslop:dev --config /config/regslop.toml
+  kdrblkbs/regslop:0.7 --config /config/regslop.toml
 ```
 
 Run `regslop --help` for all options.
 
 > **Never mount a directory at `/work/regslop_sandbox`.** On every run regslop deletes that directory recursively. If it is a mount, regslop first **deletes everything inside the mounted directory on your machine** and only then fails, because the mount point itself can't be removed.
+
+#### Build the image yourself
+
+```sh
+docker build -t regslop:dev .
+```
 
 ## Merge requests
 
@@ -147,10 +220,12 @@ pandoc input.md -o output.pdf \
 
 ### Token permissions
 
-The `[git]` token also needs write access to `out_repo`:
+The `[git]` token needs read access to all `in_repos` and write access to `out_repo`:
 
 - GitHub, fine-grained token: "Contents" and "Pull requests", both read and write. Classic token: `repo`.
 - GitLab: the scopes `api` and `write_repository`, with at least the Developer role.
+
+A fine-grained GitHub token has the same permissions for every repository you select. regslop itself only pushes to `out_repo`. If the token can read but not write, the run only fails when it pushes, after the model run. The changes are then still in `regslop_sandbox/out/`.
 
 ## Log and transcript
 
@@ -163,8 +238,10 @@ The complete conversation is written to `./regslop_transcript.json` in the worki
 
 The transcript contains your prompts and the contents of every file the model read or wrote, so treat it like the repositories themselves. It is kept outside `regslop_sandbox` on purpose: the model's file tools are restricted to the sandbox, so the model can't read or overwrite it.
 
-## Disclaimer
+## Project status
 
-This is a work in progress at best. There are lots of TODOs, some of them load-bearing. If you run it anyway, that's on you (and probably on CI).
+regslop is still a work in progress. It started as a learning project during my holiday.
 
-I do intend to keep working on this, assuming I can find the time. Which, judging by how this project started, depends mostly on how good the weather is on my next holiday.
+## License
+
+[MIT](LICENSE)

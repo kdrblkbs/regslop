@@ -4,3 +4,4 @@
 /regslop_transcript.json.tmp
 /.env
 /regslop_config.*.toml
+/bedrock-token.sh
