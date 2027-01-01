@@ -1,0 +1,38 @@
+name: Audit
+
+on:
+  push:
+    branches: ["**"]
+  # new advisories are published without any change in this repository
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # the official binary, compiling it would take minutes. update the version and the checksum
+      # together, the checksums are on https://github.com/rustsec/rustsec/releases
+      - name: Install cargo-audit
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl --proto '=https' --retry 3 -fsSL -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-audit"
+
+      # unsound crates are only a warning by default. yanked and unmaintained ones stay warnings
+      - name: Check Cargo.lock for known advisories
+        run: |
+          "$RUNNER_TEMP/cargo-audit" audit --deny unsound
