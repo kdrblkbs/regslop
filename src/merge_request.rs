@@ -16,7 +16,16 @@ use crate::git::Provider;
 use crate::log;
 
 // fixed on purpose: model output in here could mention people or trigger GitLab quick actions
-const DESCRIPTION: &str = "regslop run";
+const DESCRIPTION: &str = "\
+regslop wrote these changes and nobody has reviewed them yet. Hidden instructions in one of the \
+repositories may have influenced them.
+
+1. Read the diff first, not the rendered files: opening those loads images, and an image URL can \
+send data to another server.
+2. Look for new links, images, HTML and raw LaTeX.
+3. Check claims against the source code, above all about tests, results and approvals.
+4. Only then open the rendered files and start manual jobs, e.g. one that builds a PDF.
+";
 const ERROR_BODY_MAX_CHARS: usize = 2000;
 
 struct MergeRequest<'a> {
@@ -290,7 +299,7 @@ mod tests {
             create_body(Provider::Github, &MERGE_REQUEST),
             json!({
                 "title": "Update docs",
-                "body": "regslop run",
+                "body": DESCRIPTION,
                 "head": "regslop/update-20260131-235959",
                 "base": "main",
                 "draft": true,
@@ -300,7 +309,7 @@ mod tests {
             create_body(Provider::Gitlab, &MERGE_REQUEST),
             json!({
                 "title": "Draft: Update docs",
-                "description": "regslop run",
+                "description": DESCRIPTION,
                 "source_branch": "regslop/update-20260131-235959",
                 "target_branch": "main",
             })

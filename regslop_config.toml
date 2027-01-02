@@ -20,7 +20,7 @@ out_repo = { repository_path = "kdrblkbs/calculator-service-regulatory", source_
 
 # pushes the changes in out_repo and opens a merge request (github: pull request) after the run
 [git.merge_request]
-# optional, defaults to false. read the warning in the README before enabling it
+# optional, defaults to false. read THREAT_MODEL.md in the regslop repository before enabling it
 enabled = false
 # optional: every run that changes something pushes a new branch, this prefix plus a timestamp
 branch_prefix = "regslop/update-"
